@@ -1,0 +1,19 @@
+# 仅保留解析与清洗入口实际读取的配置；分块与索引参数由对应 CLI 提供。
+pdf:
+  routing:
+    pdf_geometry_crosscheck: true
+    known_complex_filenames: []  # 命令行使用 --known-complex 指定复杂 PDF
+    cross_page_table_join: true  # 重复表头与有证据的跨页续行逻辑拼接
+  mineru:
+    tier: basic             # MinerU 默认解析级别
+# 本阶段只处理选定解析器输出，并沿用其原始布局顺序。
+cleaning:
+  header_ratio: 0.13       # 页首 13% 内寻找重复页眉
+  footer_ratio: 0.13       # 页末 13% 内寻找重复页脚
+  repeat_fraction: 0.60   # 至少 60% 的页都出现才删除
+  min_repeat_pages: 2      # 至少跨 2 页出现
+  max_furniture_chars: 100 # 超长文本不作为页眉页脚
+
+  max_repeat_x_drift: 0.10 # 删除重复页边文字时，跨页水平中心最大漂移占比
+  max_repeat_y_drift: 0.04 # 删除重复页边文字时，跨页垂直中心最大漂移占比
+  manual_table_cell_corrections_file: reviewed_table_cell_corrections.yaml

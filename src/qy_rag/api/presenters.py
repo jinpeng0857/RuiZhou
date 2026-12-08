@@ -1,0 +1,194 @@
+"""API 响应装配、引用/图片筛选、错误信封与 SSE 格式化辅助函数。"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import HTTPException
+
+from qy_rag.agent.answerer import AnswerBackendError
+from qy_rag.schemas.api import (
+    AnswerCitation,
+    AnswerDraft,
+    EvidenceBundle,
+    EvidenceCitation,
+    EvidenceImage,
+)
+from qy_rag.storage.asset_manifest import source_pdf_name
+
+PUBLIC_SOURCE_CHUNK_FIELDS = (
+    "chunk_id", "chunk_index", "doc_id", "page_numbers", "source_refs",
+    "source_spans", "source_table_ids", "table_id", "cell_provenance",
+    "table_row_indices", "table_part_index", "row_image_refs", "block_ids",
+    "cell_ids", "figure_ids", "asset_ref", "bboxes", "source_unit_ids",
+    "heading_path", "figure_title", "source_pdf_name", "element_type",
+    "image_text", "duplicate_group_id", "duplicate_sources",
+    "page_equivalence_groups",
+)
+PUBLIC_SEARCH_CITATION_FIELDS = frozenset({
+    "n", "doc_id", "source", "parent_id", "matched_chunk_id", "page_numbers",
+    "source_chunks", "source_pdf_name", "section_path", "quote",
+})
+PUBLIC_SEARCH_IMAGE_FIELDS = frozenset({
+    "evidence_rank", "doc_id", "asset_ref", "display_ref", "original_url",
+    "display_url", "page_no", "figure_id", "figure_title", "source_pdf_name",
+})
+
+
+def _bad_gateway(error: str, message: str) -> HTTPException:
+    return HTTPException(status_code=502, detail={"error": error, "message": message})
+
+
+def _selected_citations(draft: AnswerDraft, evidence: EvidenceBundle) -> list[EvidenceCitation]:
+    """Validate answer citation markers and select cited source pages."""
+    from qy_rag.agent.graph import extract_citation_numbers, usable_answer_citation_numbers
+
+    usable_numbers = usable_answer_citation_numbers(evidence)
+    citations_by_number = {item.n: item for item in evidence.citations if item.n in usable_numbers}
+    if len(set(draft.citation_numbers)) != len(draft.citation_numbers):
+        raise _bad_gateway("invalid_answer_citations", "The answer backend returned duplicate citation numbers")
+    answer_markers = extract_citation_numbers(draft.answer)
+    if not answer_markers:
+        raise _bad_gateway("invalid_answer_citations", "Substantive answers must include at least one citation")
+    if any(marker not in citations_by_number for marker in answer_markers):
+        raise _bad_gateway("invalid_answer_citations", "The answer backend cited evidence without a valid source page")
+    if answer_markers != draft.citation_numbers:
+        raise _bad_gateway("invalid_answer_citations", "Citation numbers must match first appearance order in the answer")
+    return [citations_by_number[marker] for marker in answer_markers]
+
+
+def _selected_images(
+    draft: AnswerDraft,
+    evidence: EvidenceBundle,
+    citations: list[EvidenceCitation] | None = None,
+) -> list[EvidenceImage]:
+    """按正文引用顺序返回正式关联的全部图片，合并同一实例的引用编号。"""
+    from qy_rag.agent.graph import associated_images_for_citation
+
+    windows_by_rank = {window.rank: window for window in evidence.evidence_windows}
+    selected_by_identity: dict[tuple, EvidenceImage] = {}
+    for citation in (citations if citations is not None else _selected_citations(draft, evidence)):
+        window = windows_by_rank[citation.n]
+        for image in associated_images_for_citation(citation, window):
+            identity = (image.doc_id, image.source_pdf_sha256, image.asset_ref,
+                        getattr(image, "asset_id", None) or image.figure_id, image.page_no)
+            selected = selected_by_identity.get(identity)
+            if selected is None:
+                selected_by_identity[identity] = image.model_copy(update={
+                    "evidence_rank": citation.n, "evidence_ranks": [citation.n],
+                })
+            elif citation.n not in selected.evidence_ranks:
+                selected.evidence_ranks.append(citation.n)
+    selected_images = list(selected_by_identity.values())
+    pages_with_local_images = {
+        (image.doc_id, image.page_no)
+        for image in selected_images
+        if image.render_method != "pymupdf_page"
+    }
+    if not pages_with_local_images:
+        return selected_images
+    return [
+        image for image in selected_images
+        if not (
+            image.render_method == "pymupdf_page"
+            and (image.doc_id, image.page_no) in pages_with_local_images
+        )
+    ]
+
+
+def _readable_citations(citations: list[EvidenceCitation]) -> list[AnswerCitation]:
+    """构造只包含可核对文档位置的问答来源。"""
+    from qy_rag.agent.graph import matched_source_record
+
+    readable = []
+    for citation in citations:
+        source = matched_source_record(citation) or {}
+        readable.append(AnswerCitation(
+            n=citation.n,
+            source_pdf_name=(source_pdf_name(source.get("source_path"))
+                             or source_pdf_name(citation.source)
+                             or source_pdf_name(source.get("source_pdf_name"))),
+            page_numbers=citation.page_numbers,
+            section_path=[title for title in source.get("heading_path") or [] if title.strip()],
+        ))
+    return readable
+
+
+def _public_source_chunk(source: dict[str, Any]) -> dict[str, Any]:
+    """Project source lineage to documented fields and keep only the PDF basename."""
+    public_source = {
+        field: source[field]
+        for field in PUBLIC_SOURCE_CHUNK_FIELDS
+        if field in source
+    }
+    public_source.pop("source_pdf_name", None)
+    pdf_name = (
+        source_pdf_name(source.get("source_pdf_name"))
+        or source_pdf_name(source.get("source_path"))
+        or source_pdf_name(source.get("source"))
+    )
+    if pdf_name:
+        public_source["source_pdf_name"] = pdf_name
+    return public_source
+
+
+def _public_search_image(image: EvidenceImage) -> dict[str, Any]:
+    """Serialize declared search image fields and normalize the source filename."""
+    public_image = image.model_dump(include=PUBLIC_SEARCH_IMAGE_FIELDS)
+    pdf_name = source_pdf_name(image.source_pdf_name)
+    if pdf_name:
+        public_image["source_pdf_name"] = pdf_name
+    else:
+        public_image.pop("source_pdf_name", None)
+    return public_image
+
+
+def _public_search_response(evidence: EvidenceBundle) -> dict[str, Any]:
+    """Serialize search evidence with the public source-field allowlist."""
+    citations = []
+    for citation in evidence.citations:
+        source_chunks = [_public_source_chunk(source) for source in citation.source_chunks]
+        pdf_name = next(
+            (source["source_pdf_name"] for source in source_chunks
+             if source.get("source_pdf_name")),
+            source_pdf_name(citation.source),
+        )
+        citation_data = citation.model_dump(include=PUBLIC_SEARCH_CITATION_FIELDS)
+        citation_data.update(
+            source=pdf_name,
+            source_pdf_name=pdf_name,
+            source_chunks=source_chunks,
+        )
+        citations.append(citation_data)
+    return {
+        "evidence_windows": [
+            {
+                **window.model_dump(exclude={"images"}),
+                "images": [_public_search_image(image) for image in window.images],
+            }
+            for window in evidence.evidence_windows
+        ],
+        "citations": citations,
+    }
+
+
+def _retrieval_unavailable() -> HTTPException:
+    return HTTPException(status_code=503, detail={
+        "error": "evidence_unavailable",
+        "message": "The retrieval backend is unavailable",
+    })
+
+
+def _format_sse(event: str, payload: dict[str, Any]) -> str:
+    """Format one Server-Sent Event frame with JSON data."""
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _error_payload_from_http(exc: HTTPException) -> dict[str, Any]:
+    """Convert an HTTPException into a structured SSE error payload."""
+    detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+    return {
+        "status": exc.status_code,
+        "error": detail.get("error", "request_failed"),
+        "message": detail.get("message", "Request failed"),
+    }

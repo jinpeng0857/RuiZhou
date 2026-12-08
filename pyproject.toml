@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qy-rag"
+version = "0.17.36"
+description = "Local page-level OpenDataLoader + MinerU routing, Qdrant hybrid retrieval, and cited RAG"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "pydantic>=2.7,<3", "PyYAML>=6,<7", "Pillow>=10,<13", "openai>=1.100,<3",
+  "PyMuPDF>=1.25,<2", "opendataloader-pdf>=2,<3",
+  "langchain-core>=1,<2",
+  "python-dotenv>=1,<2",
+]
+
+[project.optional-dependencies]
+api = ["fastapi>=0.115,<1", "uvicorn[standard]>=0.30,<1"]
+eval = ["rapidfuzz>=3,<4"]
+mineru = ["mineru>=4.0,<5"]
+cleaning = ["ftfy>=6.3,<7"]
+retrieval = ["langchain-qdrant>=1,<2", "sentence-transformers>=5,<7", "qdrant-client>=1.13,<3"]
+postgresql = ["psycopg[binary]>=3.2,<4"]
+dev = ["pytest>=8,<10", "httpx>=0.27,<1", "qdrant-client>=1.13,<3", "psycopg[binary]>=3.2,<4"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"qy_rag.storage" = ["migrations/*.sql"]
+"qy_rag.api" = ["web/*.html", "web/*.css", "web/*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = ["-m", "not evaluation and not offline_manifest and not real_sample and not postgres"]
+markers = [
+  "postgres: tests that connect to the dedicated PostgreSQL test database qy_rag_test",
+  "evaluation: tests covering preprocessing and retrieval evaluation runners and schemas",
+  "offline_manifest: tests for standalone offline evidence and figure manifest scripts",
+  "real_sample: regression tests pinned to real local device PDF samples",
+  "smoke: environment import and version consistency smoke tests",
+]
