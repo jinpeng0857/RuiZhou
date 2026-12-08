@@ -246,8 +246,6 @@ def _answer_timeout_seconds() -> float:
     """Resolve configured answer model timeout in seconds, falling back to 60s."""
     raw = os.getenv("QY_RAG_ANSWER_TIMEOUT_SECONDS", "").strip()
     if not raw:
-        raw = (dotenv_values(PROJECT_ENV_PATH).get("QY_RAG_ANSWER_TIMEOUT_SECONDS") or "").strip()
-    if not raw:
         return 60.0
     try:
         parsed = float(raw)
@@ -274,13 +272,11 @@ def health():
 
 
 def _check_postgres_ready() -> str:
-    """探测 PostgreSQL 连通性；未配置数据库时返回 skipped。"""
-    from qy_rag.storage.database_config import get_database_url
-
-    database_url = get_database_url()
-    if not database_url:
-        return "skipped"
+    """探测 PostgreSQL 连通性；未配置或不可用时返回 error。"""
     try:
+        database_url = get_database_url()
+        if not database_url:
+            return "error"
         import psycopg
         with psycopg.connect(database_url, connect_timeout=3) as conn:
             with conn.cursor() as cur:
@@ -315,7 +311,7 @@ def ready():
         "postgres": _check_postgres_ready(),
         "qdrant": _check_qdrant_ready(),
     }
-    is_ready = all(state in {"ok", "skipped"} for state in checks.values())
+    is_ready = all(state == "ok" for state in checks.values())
     payload = {"status": "ready" if is_ready else "degraded", "checks": checks}
     return JSONResponse(status_code=200 if is_ready else 503, content=payload)
 
