@@ -83,6 +83,8 @@ def _source_path(value: str, data_dir: Path, source_base: Path | None) -> Path:
     if source.is_absolute():
         return source
     candidates = ([source_base / source] if source_base else []) + [data_dir / source]
+    if source_base is None and source.parts and source.parts[0] == data_dir.name:
+        candidates.append(data_dir.parent / source)
     return next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
 
 
@@ -176,6 +178,8 @@ def _enhance_image(source: Path, destination: Path,
 
 def _render_pdf_region(pdf_path: Path, page_no: int, bbox: list[float]) -> Image.Image | None:
     """将重叠图像元素的原 PDF 区域合成到同一张展示图。"""
+    if pdf_path.suffix.lower() != ".pdf":
+        return None
     try:
         with pymupdf.open(pdf_path) as document:
             if page_no < 1 or page_no > document.page_count:
@@ -241,7 +245,7 @@ def persist_document_assets(record: DocumentRecord, *, data_dir: str | Path,
 
 def extract_native_image_text(pdf_path: Path, sources: list[dict[str, Any]]) -> None:
     """从已有 PDF 文本层提取图内标注，缺失和失败均保留明确状态。"""
-    if not pdf_path.is_file():
+    if not pdf_path.is_file() or pdf_path.suffix.lower() != ".pdf":
         for source in sources:
             source["image_text_status"] = "source_pdf_unavailable"
         return
@@ -493,7 +497,7 @@ def _bbox_iou(first: list[float] | tuple[float, ...],
 def _extract_native_images(record: DocumentRecord, sources: list[dict[str, Any]],
                            data_root: Path, source_base: Path | None) -> list[dict[str, Any]]:
     pdf_path = _source_path(record.source_path, data_root, source_base)
-    if not pdf_path.is_file():
+    if not pdf_path.is_file() or pdf_path.suffix.lower() != ".pdf":
         return []
     import pymupdf
 
@@ -656,6 +660,8 @@ def _render_vector_page_sources(record: DocumentRecord, data_root: Path,
     if not pdf_name:
         return [], []
     pdf_path = _source_path(record.source_path, data_root, source_base)
+    if pdf_path.suffix.lower() != ".pdf":
+        return [], []
     if not pdf_path.is_file():
         return [], [_vector_render_failure(record, pdf_name, pdf_path, None,
                                            FileNotFoundError("Source PDF is missing"))]

@@ -1,3 +1,63 @@
+# v0.17.40 — 修复资产持久化阶段误将非 PDF（含 Markdown）交由 PyMuPDF 检查内嵌图片
+
+## Changed
+- `src/qy_rag/ingestion/assets.py`：`_render_pdf_region`、`extract_native_image_text`、`_extract_native_images` 与 `_render_vector_page_sources` 对非 `.pdf` 源文件（如 `.md`/`.xlsx`）直接跳过 `pymupdf.open`，避免误报 `Unable to inspect embedded PDF images` 阻断索引发布。
+- `tests/test_asset_ingestion.py`：新增 `test_persist_assets_skips_pdf_inspection_for_markdown_source` 回归测试（修复前复现 `Unable to inspect embedded PDF images (RuntimeError)`，修复后通过）。
+- `pyproject.toml`、`README.md`、`src/qy_rag/api/main.py` 版本号同步至 `0.17.40`。
+
+## Verification
+- 回归测试：`python -m pytest tests/test_asset_ingestion.py -q` → **33 passed in 8.28s**。
+- 全量回归：`conda run -n mu-rag python -m pytest -q` → **484 passed, 183 deselected in 43.49s**。
+
+# v0.17.39 — 新增 Wiki 高频机型导出、图件候选提取与转正门控校验脚本
+
+## Added
+- `scripts/export_top_wiki_models.py`：只读统计并导出待优先核验的 Top N 高频机型 draft Wiki 清单（按工单频次 + 活跃手册覆盖度排序）。
+- `scripts/suggest_wiki_diagram_links.py`：只读检索已入库的爆炸图/电路图资产与表格原文行，为指定机型生成带真实 `doc_id`、`page_no`、`asset_ref`、`diagram_code` 的候选关联草稿，不编造图号或物料编码。
+- `scripts/validate_wiki.py`：Wiki 转正门控校验脚本，默认只读校验必填字段、图片资产存在/非空/可解码性及正文 `[图号#标号]` 与配件表一致性；仅人工显式传入 `--promote --verified-by <核验人>` 且全校验通过时才更新为 `verified` 并记录核验人与日期。
+- `tests/unit/test_wiki_governance_scripts.py`：覆盖上述 3 个脚本核心逻辑与门控拦截的单元测试。
+
+## Changed
+- `pyproject.toml`、`README.md` 版本号同步至 `0.17.39`。
+
+## Verification
+- 单元测试：`python -m pytest tests/unit/test_wiki_governance_scripts.py -q` → **2 passed**。
+- 真实库只读试跑：`export_top_wiki_models.py --top 10` 与 `suggest_wiki_diagram_links.py --model RZCRT-2516EF` 均正常输出。
+
+# v0.17.38 — 检索层接入 Wiki models 双轨提取与 5 档机型隔离/加权
+
+## Added
+- `src/qy_rag/retrieval/model_matching.py`：新增机型结构化提取（完整型号 / 无前缀规格 / 系列简称）、Wiki 双轨提取（优先 `metadata["applicable_models"]`，回退正文首行 `适用机型:` 与标题路径）及 5 档匹配分级与加权/隔离逻辑。
+- `tests/unit/test_model_matching.py`：新增 5 档优先级、前缀冲突、代数冲突、Wiki 双轨兼容与无机型降级单元测试。
+
+## Changed
+- `src/qy_rag/retrieval/retriever.py`：移除旧 `_MODEL_TOKEN_PATTERN` / `_extract_model_tokens` / `_filter_conflicting_model_candidates`，接入 `filter_conflicting_model_candidates` 与 `apply_model_score_weights`（5 档系数：T1 `×1.20` > T2 `×1.08` > T3 `×1.00` > T4 `×0.35` > T5 `×0.15` 且有 T1–T3 时前置过滤）。
+- `src/qy_rag/schemas/document.py`、`src/qy_rag/parsing/markdown_parser.py`、`src/qy_rag/ingestion/structured_chunking.py`：补齐 Wiki frontmatter `models` 到 `DocumentRecord.applicable_models` 与 chunk `metadata["applicable_models"]` 的透传。
+- `tests/unit/test_anti_omission_and_model_isolation.py`：同步更新调用新 `model_matching` 接口。
+- `pyproject.toml`、`README.md` 版本号同步至 `0.17.38`。
+
+## Removed
+- `src/qy_rag/retrieval/retriever.py` 中旧版仅识别 `EF|E|F` 的 `_MODEL_TOKEN_PATTERN`、`_extract_model_tokens` 与 `_filter_conflicting_model_candidates`。
+
+## Verification
+- 单元测试：`python -m pytest tests/unit/test_model_matching.py tests/unit/test_anti_omission_and_model_isolation.py -q` → **9 passed in 4.88s**。
+- 15 条专项回归前后对比（11 条指定机型 + 4 条泛查/对比）：Top-5 异前缀串答率 `29.1% → 0.0%`，Top-5 异机型总串答率 `58.2% → 30.6%`（且剩余 T4 均强降权垫底），Top-1 同机型/同系列命中率 `0.0% → 100.0%`，泛查 Top-5 一致率 `100.0%`。
+
+# v0.17.37 — 修复资产相对路径双重拼接风险并新增活跃手册资产只读巡检脚本
+
+## Added
+- `scripts/check_manual_assets.py`：只读巡检脚本，扫描所有活跃手册（`ingestion_state.sqlite3` + `assets.jsonl`），校验图片文件存在性、文件大小 > 0 与 Pillow 正常解码，输出缺失/损坏清单。
+- `tests/test_asset_ingestion.py`：新增 `test_persist_assets_resolves_data_prefixed_relative_path_without_source_base` 回归测试（改前复现 `FileNotFoundError`，改后通过）。
+
+## Changed
+- `src/qy_rag/ingestion/assets.py`：`_source_path()` 在 `source_base is None` 且相对路径以 `data_dir.name` 开头时增加 `data_dir.parent / source` 候选，防止 `data/data/...` 双重拼接触发 `AssetPersistenceError`。
+- `pyproject.toml`、`README.md` 版本号同步至 `0.17.37`。
+
+## Verification
+- 单元测试：`python -m pytest tests/test_asset_ingestion.py -q` → **32 passed in 14.50s**。
+- 目标文档重跑：`python -B scripts/build_chunks.py --data-dir data --doc-id 417ac9b898fe7e2f --require-cleaned` → `succeeded`（25 父块，37 子块，0 资产失败）。
+- 全量巡检：`python -B scripts/check_manual_assets.py --data-dir data` → `活跃手册数: 17 | 校验资产数: 351 | 异常数: 0`。
+
 # v0.17.36 — 等价精简 parsing/router.py 三个超长函数
 
 ## Changed

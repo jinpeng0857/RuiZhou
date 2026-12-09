@@ -39,7 +39,7 @@ from qy_rag.parsing.engines import EngineRun, MineruEngine, OpenDataLoaderEngine
 from qy_rag.parsing.profiles import PageProfile, normalized_char_count, profile_pdf
 from qy_rag.storage.stage_cache import file_sha256
 from qy_rag.schemas.document import (
-    DocumentRecord, FigureRecord, LayoutBlockRecord, SectionRecord,
+    DocumentRecord, FigureRecord, SectionRecord,
     TableCellRecord, TableRecord,
 )
 from qy_rag.storage.json_store import save_record

@@ -20,7 +20,6 @@ from qy_rag.ingestion.assets import AssetBundle
 from qy_rag.ingestion.image_binding import attach_image_bindings
 from qy_rag.schemas.document import (
     DocumentRecord, FigureRecord, LayoutBlockRecord, TableRecord, TableCellRecord,
-    LogicalTableCellRecord,
 )
 from qy_rag.storage.asset_manifest import source_pdf_name
 
@@ -812,5 +811,9 @@ def build_structured_documents(record: DocumentRecord,
             }
         out.append(_document(text.strip(), **meta))
     out.extend(vector_page_documents)
+    if record.applicable_models:
+        models_copy = list(record.applicable_models)
+        for doc in out:
+            doc.metadata["applicable_models"] = list(models_copy)
     attach_image_bindings(record, out, assets)
     return out

@@ -183,6 +183,94 @@ def _parse_table_tokens(
     return table, idx
 
 
+def _append_markdown_heading(
+    record: DocumentRecord,
+    section_stack: list[tuple[int, str]],
+    tok: Any,
+    inline_tok: Any,
+    *,
+    doc_id: str,
+    line_offset: int,
+    append_block: Any,
+) -> None:
+    level = int(tok.tag[1]) if len(tok.tag) > 1 and tok.tag[1].isdigit() else 1
+    heading_text, _ = _extract_inline(inline_tok) if inline_tok else ("", [])
+    if not heading_text:
+        return
+    while section_stack and section_stack[-1][0] >= level:
+        section_stack.pop()
+    parent_sec_id = section_stack[-1][1] if section_stack else None
+    section_id = f"{doc_id}_section_{len(record.sections) + 1:04d}"
+    block = append_block(
+        kind="heading",
+        label=tok.tag,
+        text=heading_text,
+        section_id=section_id,
+        heading_level=level,
+        source_ref=_line_ref(tok, line_offset),
+    )
+    record.sections.append(
+        SectionRecord(
+            section_id=section_id,
+            title=heading_text,
+            level=level,
+            page_number=1,
+            heading_block_id=block.block_id,
+            parent_section_id=parent_sec_id,
+        )
+    )
+    section_stack.append((level, section_id))
+
+
+def _append_markdown_paragraph(
+    record: DocumentRecord,
+    tok: Any,
+    inline_tok: Any,
+    *,
+    doc_id: str,
+    root: Path,
+    line_offset: int,
+    list_depth: int,
+    sec_id: str | None,
+    next_order: int,
+    append_block: Any,
+) -> None:
+    para_text, images = _extract_inline(inline_tok) if inline_tok else ("", [])
+    line_ref = _line_ref(tok, line_offset)
+    if para_text:
+        kind = "list_item" if list_depth > 0 else "paragraph"
+        append_block(
+            kind=kind,
+            label=kind,
+            text=para_text,
+            section_id=sec_id,
+            source_ref=line_ref,
+        )
+    for alt, raw_src in images:
+        rel_img = _normalize_image_path(raw_src, root)
+        if rel_img is None:
+            record.warnings.append(f"Markdown 图片路径无效或越界，已跳过：{raw_src}")
+            continue
+        fig_id = f"{doc_id}_figure_{len(record.figures) + 1:04d}"
+        record.figures.append(FigureRecord(
+            figure_id=fig_id,
+            page_number=1,
+            image_path=rel_img,
+            caption=alt or None,
+            source_ref=line_ref,
+            reading_order=next_order,
+            engine="markdown",
+        ))
+        append_block(
+            kind="picture",
+            label="image",
+            text=alt,
+            section_id=sec_id,
+            source_ref=line_ref,
+            figure_id=fig_id,
+        )
+
+
 def parse_markdown(
     md_path: str | Path,
     data_dir: str | Path,
@@ -201,11 +289,20 @@ def parse_markdown(
     doc_id = digest[:16]
     title = str(meta.get("title") or source.stem).strip() or source.stem
 
+    raw_models = meta.get("models")
+    if isinstance(raw_models, list):
+        applicable_models = [str(m).strip() for m in raw_models if str(m).strip()]
+    elif isinstance(raw_models, str) and raw_models.strip():
+        applicable_models = [raw_models.strip()]
+    else:
+        applicable_models = []
+
     record = DocumentRecord(
         doc_id=doc_id,
         source_path=str(source),
         title=title,
         parser="markdown",
+        applicable_models=applicable_models,
     )
     page = PageRecord(page_number=1, page_image="", raw_text=body, clean_text=body)
     record.pages.append(page)
@@ -270,71 +367,20 @@ def parse_markdown(
         elif tok.type == "list_item_close":
             list_depth = max(0, list_depth - 1)
         elif tok.type == "heading_open":
-            level = int(tok.tag[1]) if len(tok.tag) > 1 and tok.tag[1].isdigit() else 1
             inline_tok = tokens[idx + 1] if idx + 1 < len(tokens) else None
-            heading_text, _ = _extract_inline(inline_tok) if inline_tok else ("", [])
-            if heading_text:
-                while section_stack and section_stack[-1][0] >= level:
-                    section_stack.pop()
-                parent_sec_id = section_stack[-1][1] if section_stack else None
-                section_id = f"{doc_id}_section_{len(record.sections) + 1:04d}"
-                block = _append_block(
-                    kind="heading",
-                    label=tok.tag,
-                    text=heading_text,
-                    section_id=section_id,
-                    heading_level=level,
-                    source_ref=_line_ref(tok, line_offset),
-                )
-                record.sections.append(
-                    SectionRecord(
-                        section_id=section_id,
-                        title=heading_text,
-                        level=level,
-                        page_number=1,
-                        heading_block_id=block.block_id,
-                        parent_section_id=parent_sec_id,
-                    )
-                )
-                section_stack.append((level, section_id))
+            _append_markdown_heading(
+                record, section_stack, tok, inline_tok,
+                doc_id=doc_id, line_offset=line_offset, append_block=_append_block,
+            )
             idx += 2
         elif tok.type == "paragraph_open":
             inline_tok = tokens[idx + 1] if idx + 1 < len(tokens) else None
-            para_text, images = _extract_inline(inline_tok) if inline_tok else ("", [])
-            line_ref = _line_ref(tok, line_offset)
-            sec_id = _current_section_id()
-            if para_text:
-                _append_block(
-                    kind="list_item" if list_depth > 0 else "paragraph",
-                    label="list_item" if list_depth > 0 else "paragraph",
-                    text=para_text,
-                    section_id=sec_id,
-                    source_ref=line_ref,
-                )
-            for alt, raw_src in images:
-                rel_img = _normalize_image_path(raw_src, root)
-                if rel_img is None:
-                    record.warnings.append(f"Markdown 图片路径无效或越界，已跳过：{raw_src}")
-                    continue
-                fig_id = f"{doc_id}_figure_{len(record.figures) + 1:04d}"
-                fig = FigureRecord(
-                    figure_id=fig_id,
-                    page_number=1,
-                    image_path=rel_img,
-                    caption=alt or None,
-                    source_ref=line_ref,
-                    reading_order=order + 1,
-                    engine="markdown",
-                )
-                record.figures.append(fig)
-                _append_block(
-                    kind="picture",
-                    label="image",
-                    text=alt,
-                    section_id=sec_id,
-                    source_ref=line_ref,
-                    figure_id=fig_id,
-                )
+            _append_markdown_paragraph(
+                record, tok, inline_tok,
+                doc_id=doc_id, root=root, line_offset=line_offset,
+                list_depth=list_depth, sec_id=_current_section_id(),
+                next_order=order + 1, append_block=_append_block,
+            )
             idx += 2
         elif tok.type in {"fence", "code_block"}:
             code_text = tok.content.rstrip("\n")
