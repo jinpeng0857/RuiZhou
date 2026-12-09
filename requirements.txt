@@ -1,4 +1,4 @@
-# qy_rag v0.17.23: base environment, local parser orchestration, API & retrieval.
+# qy_rag: base environment, local parser orchestration, API & retrieval.
 # Cleaning preserves the selected parser's source order.
 # OpenDataLoader requires Java >= 11 available on PATH.
 opendataloader-pdf>=2,<3
@@ -7,6 +7,9 @@ Pillow>=10,<13
 pydantic>=2.7,<3
 PyYAML>=6,<7
 python-dotenv>=1,<2
+markdown-it-py>=3,<5
+openpyxl>=3.1,<4
+psycopg[binary]>=3.2,<4
 langchain-core>=1,<2
 fastapi>=0.115,<1
 uvicorn[standard]>=0.30,<1
@@ -18,14 +21,13 @@ rapidfuzz>=3,<4
 # 字符异常时可选用 ftfy 进行可信的可逆编码修复；缺失时仍能运行基础规则。
 ftfy>=6.3,<7
 
-# Install into a SEPARATE Conda environment to isolate MinerU runtimes.
-# Recommended: conda create -n qy-mineru python=3.11 -y
-# Then: python -m pip install -r requirements-mineru.txt
-mineru>=4.0,<5
+# Optional: MinerU is NOT installed by default.
+# If needed for complex PDF tables, install `mineru>=4.0,<5` in a SEPARATE Conda environment.
 
-# Optional: Qdrant/BGE-M3 retrieval. Install CUDA-compatible torch first.
+# Qdrant / BGE-M3 hybrid retrieval (dense + BM25 sparse + rerank). Install CUDA-compatible torch first.
 langchain-qdrant>=1,<2
 qdrant-client>=1.13,<3
+fastembed>=0.4,<1
 sentence-transformers>=5,<7
 
 # Optional only for separate image/text association (NOT PDF parsing).

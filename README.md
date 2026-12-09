@@ -1,6 +1,6 @@
 # QY-RAG
 
-**当前版本：v0.17.40**
+**当前版本：v0.17.41**
 
 本地化多格式文档解析、混合检索（Dense + Sparse + Rerank）与带证据引用的 RAG 问答系统。
 
@@ -42,7 +42,7 @@ conda activate qy-rag
 安装依赖（如需 GPU 加速，请先按本机 CUDA 版本安装 PyTorch，再执行下面命令）：
 
 ```bash
-pip install -e .
+pip install -e ".[api,postgresql,retrieval,cleaning]"
 pip install -r requirements.txt
 ```
 
@@ -172,4 +172,3 @@ python -m dotenv -f .env run --override -- python -m uvicorn qy_rag.api.main:app
   ```bash
   python -B scripts/sync_active_documents.py --data-dir data --apply
   ```
-- **数据契约与架构说明**：详见 [docs/data_contract.md](docs/data_contract.md) 与 [docs/技术架构与实现说明.md](docs/技术架构与实现说明.md)。

@@ -10,7 +10,7 @@ never mistaken for new source documents. Matching is case-insensitive.
 
 from pathlib import Path
 
-from qy_rag.parsing.markdown_parser import MARKDOWN_SUFFIXES
+from qy_rag.parsing.markdown_parser import MARKDOWN_SUFFIXES, is_verified_markdown
 
 
 SUPPORTED_DOCUMENT_SUFFIXES = frozenset({
@@ -24,7 +24,7 @@ def discover_documents(
     *,
     suffixes: frozenset[str] = SUPPORTED_DOCUMENT_SUFFIXES,
 ) -> list[Path]:
-    """枚举 source_documents 当前层及 wiki/ 子目录支持的源文档并稳定排序。"""
+    """枚举 source_documents 当前层及 wiki/ 子目录支持的源文档并稳定排序（Markdown 仅允许 status: verified）。"""
     directory = Path(data_dir).expanduser()
     if not directory.exists():
         raise FileNotFoundError(f"Document input directory does not exist: {directory}")
@@ -33,13 +33,17 @@ def discover_documents(
     source_root = directory / "source_documents"
     candidates = [
         p for p in source_root.glob("*")
-        if p.is_file() and p.suffix.lower() in suffixes
+        if p.is_file()
+        and p.suffix.lower() in suffixes
+        and (p.suffix.lower() not in MARKDOWN_SUFFIXES or is_verified_markdown(p))
     ]
     wiki_dir = source_root / "wiki"
     if wiki_dir.is_dir() and (suffixes & MARKDOWN_SUFFIXES):
         candidates.extend(
             p for p in wiki_dir.glob("*")
-            if p.is_file() and p.suffix.lower() in MARKDOWN_SUFFIXES
+            if p.is_file()
+            and p.suffix.lower() in MARKDOWN_SUFFIXES
+            and is_verified_markdown(p)
         )
     return sorted(candidates, key=lambda p: (p.name.casefold(), p.name))
 
