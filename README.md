@@ -154,6 +154,12 @@ python -B scripts/index_chunks.py --data-dir data --embedding-model models/bge-m
 
 ### 7. 启动问答服务并验证
 
+**可选 — 启动本地常驻模型服务（消除冷启动）**：如需避免每次重启服务或运行脚本时重复加载 BGE-M3 与 BGE-Reranker，可在独立终端启动常驻模型服务（无 GPU 时将 `--device cuda` 改为 `--device cpu`），并在 `.env` 中设置 `QY_RAG_MODEL_SERVER_URL=http://127.0.0.1:8001`：
+
+```bash
+python -B scripts/run_model_server.py --embedding-model models/bge-m3 --reranker-model models/bge-reranker-v2-m3 --device cuda --host 127.0.0.1 --port 8001
+```
+
 启动 HTTP / Web 服务：
 
 ```bash
@@ -162,7 +168,7 @@ python -m dotenv -f .env run --override -- python -m uvicorn qy_rag.api.main:app
 
 验证服务：
 - 浏览器访问 `http://127.0.0.1:8000` 打开 Web 问答页面。
-- 健康检查：`curl http://127.0.0.1:8000/health`。
+- 健康与就绪检查：`curl http://127.0.0.1:8000/health`、`curl http://127.0.0.1:8000/ready`。
 
 ---
 
@@ -171,4 +177,8 @@ python -m dotenv -f .env run --override -- python -m uvicorn qy_rag.api.main:app
 - **删改源文档后同步清理**：若删除或替换了 `data/source_documents/` 中的文档，运行以下命令清理过期缓存、PostgreSQL 发布指针与 Qdrant 向量点：
   ```bash
   python -B scripts/sync_active_documents.py --data-dir data --apply
+  ```
+- **Wiki 草稿校验与转正**：
+  ```bash
+  python -B scripts/validate_wiki.py data/source_documents/wiki/<file>.md --data-dir data --promote --verified-by "<核验人>"
   ```
