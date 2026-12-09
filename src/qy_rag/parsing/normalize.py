@@ -356,6 +356,73 @@ def normalize_opendataloader(payload: dict[str, Any], pdf: Path, data_dir: Path,
         raise ParserError(f'Invalid OpenDataLoader output ({type(exc).__name__})') from exc
 
 
+def _build_odl_table(
+    node: dict[str, Any],
+    record: DocumentRecord,
+    *,
+    doc_id: str,
+    page: int,
+    source_ref: str | None,
+    reading_order: int,
+    symbol_maps: dict[int, dict[str, str]],
+) -> TableRecord:
+    table_id = f'{doc_id}_table_{len(record.tables)+1:04d}'
+    page_record = record.pages[page - 1]
+    raw_bbox = node.get('bounding box')
+    table_bbox = _odl_bbox(raw_bbox, page_record.width, page_record.height)
+    warning = _bbox_warning('OpenDataLoader', page, 'table', raw_bbox, table_bbox)
+    if warning:
+        record.warnings.append(warning)
+    table = TableRecord(
+        table_id=table_id,
+        page_numbers=[page],
+        num_rows=_parser_integer(node.get('number of rows') or 0, 'OpenDataLoader number of rows'),
+        num_cols=_parser_integer(node.get('number of columns') or 0, 'OpenDataLoader number of columns'),
+        bbox=table_bbox,
+        source_ref=source_ref,
+        reading_order=reading_order,
+    )
+    for ri, row in enumerate(node.get('rows') or []):
+        cells = row.get('cells', []) if isinstance(row, dict) else []
+        for ci, cell in enumerate(cells):
+            if not isinstance(cell, dict):
+                continue
+            r = max(0, _parser_integer(cell.get('row number') or ri + 1, 'OpenDataLoader row number') - 1)
+            c = max(0, _parser_integer(cell.get('column number') or ci + 1, 'OpenDataLoader column number') - 1)
+            value = resolve_symbols(_all_text(cell), page, symbol_maps)
+            raw_cell_bbox = cell.get('bounding box')
+            cell_bbox = _odl_bbox(raw_cell_bbox, page_record.width, page_record.height)
+            warning = _bbox_warning('OpenDataLoader', page, 'table cell', raw_cell_bbox, cell_bbox)
+            if warning:
+                record.warnings.append(warning)
+            table.cells.append(TableCellRecord(
+                cell_id=f'{table_id}_cell_{len(table.cells)+1:04d}',
+                table_id=table_id,
+                page_number=page,
+                row_index=r,
+                column_index=c,
+                row_span=max(1, _parser_integer(cell.get('row span') or 1, 'OpenDataLoader row span')),
+                col_span=max(1, _parser_integer(cell.get('column span') or 1, 'OpenDataLoader column span')),
+                text=value,
+                normalized_text=' '.join(value.split()),
+                bbox=cell_bbox,
+                images=[
+                    CellImageRecord(
+                        source_ref=str(image.get('id', image.get('source') or '')),
+                        image_path=str(image.get('source') or ''),
+                        bbox=_odl_bbox(image.get('bounding box'), page_record.width, page_record.height),
+                    )
+                    for image, _ in _odl_image_nodes(cell, page)
+                ],
+                column_header=(
+                    r == 0 and str(cell.get('pdfua_tag') or '').upper() == 'TH' and bool(value.strip())
+                ),
+            ))
+    table.num_rows = max(table.num_rows, max((c.row_index + c.row_span for c in table.cells), default=0))
+    table.num_cols = max(table.num_cols, max((c.column_index + c.col_span for c in table.cells), default=0))
+    return table
+
+
 def _normalize_opendataloader(
         payload: dict[str, Any], pdf: Path, data_dir: Path, doc_id: str
 ) -> DocumentRecord:
@@ -415,60 +482,12 @@ def _normalize_opendataloader(
             record.warnings.append(f'Element on out-of-range page {page}: {kind}')
             return
         if kind == 'table':
-            table_id = f'{doc_id}_table_{len(record.tables)+1:04d}'
-            page_record = record.pages[page-1]
-            raw_bbox = node.get('bounding box')
-            table_bbox = _odl_bbox(raw_bbox, page_record.width, page_record.height)
-            warning = _bbox_warning('OpenDataLoader', page, 'table', raw_bbox, table_bbox)
-            if warning:
-                record.warnings.append(warning)
-            table = TableRecord(table_id=table_id, page_numbers=[page],
-                                num_rows=_parser_integer(
-                                    node.get('number of rows') or 0, 'OpenDataLoader number of rows'),
-                                num_cols=_parser_integer(
-                                    node.get('number of columns') or 0,
-                                    'OpenDataLoader number of columns'),
-                                bbox=table_bbox,
-                                source_ref=source_ref, reading_order=order + 1)
-            for ri, row in enumerate(node.get('rows') or []):
-                cells = row.get('cells', []) if isinstance(row, dict) else []
-                for ci, cell in enumerate(cells):
-                    if not isinstance(cell, dict):
-                        continue
-                    r = max(0, _parser_integer(
-                        cell.get('row number') or ri+1, 'OpenDataLoader row number')-1)
-                    c = max(0, _parser_integer(
-                        cell.get('column number') or ci+1, 'OpenDataLoader column number')-1)
-                    value = resolve_symbols(_all_text(cell), page, symbol_maps)
-                    raw_cell_bbox = cell.get('bounding box')
-                    cell_bbox = _odl_bbox(
-                        raw_cell_bbox, page_record.width, page_record.height)
-                    warning = _bbox_warning(
-                        'OpenDataLoader', page, 'table cell', raw_cell_bbox, cell_bbox)
-                    if warning:
-                        record.warnings.append(warning)
-                    table.cells.append(TableCellRecord(
-                        cell_id=f'{table_id}_cell_{len(table.cells)+1:04d}',table_id=table_id,
-                        page_number=page,row_index=r,column_index=c,
-                        row_span=max(1, _parser_integer(
-                            cell.get('row span') or 1, 'OpenDataLoader row span')),
-                        col_span=max(1, _parser_integer(
-                            cell.get('column span') or 1, 'OpenDataLoader column span')),
-                        text=value,normalized_text=' '.join(value.split()),
-                        bbox=cell_bbox,
-                        images=[
-                            CellImageRecord(
-                                source_ref=str(image.get('id', image.get('source') or '')),
-                                image_path=str(image.get('source') or ''),
-                                bbox=_odl_bbox(image.get('bounding box'),
-                                               page_record.width, page_record.height))
-                            for image, _ in _odl_image_nodes(cell, page)
-                        ],
-                        column_header=(r == 0 and str(cell.get('pdfua_tag') or '').upper() == 'TH'
-                                       and bool(value.strip())),
-                    ))
-            table.num_rows = max(table.num_rows, max((c.row_index+c.row_span for c in table.cells),default=0))
-            table.num_cols = max(table.num_cols, max((c.column_index+c.col_span for c in table.cells),default=0))
+            table = _build_odl_table(
+                node, record, doc_id=doc_id, page=page,
+                source_ref=source_ref, reading_order=order + 1,
+                symbol_maps=symbol_maps,
+            )
+            table_id = table.table_id
             record.tables.append(table)
             if source_ref:
                 tables_by_source[source_ref] = table

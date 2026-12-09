@@ -270,3 +270,4 @@ class DocumentRecord(BaseModel):
     pages: list[PageRecord] = Field(default_factory=list)
     parser_image_counts: dict[int, int] = Field(default_factory=dict)
     figures: list[FigureRecord] = Field(default_factory=list)
+    applicable_models: list[str] = Field(default_factory=list)

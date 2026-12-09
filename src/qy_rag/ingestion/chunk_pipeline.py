@@ -485,6 +485,65 @@ def _add_heading_source(metadata: dict, heading_source: dict | None) -> bool:
     return True
 
 
+_SOURCE_LIST_FIELDS = (
+    "page_numbers", "page_image_paths", "figure_ids", "cell_ids",
+    "block_ids", "source_refs", "image_paths", "asset_ref", "bboxes",
+    "reading_orders", "source_unit_ids",
+)
+
+
+def _build_length_counter(tokenizer_path: str | Path | None) -> tuple[Any, str, dict[str, Any]]:
+    if tokenizer_path is not None and Path(tokenizer_path).is_dir():
+        # tokenizer 只能从本地路径加载，不会意外下载模型文件。
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_path), local_files_only=True)
+        return (
+            lambda value: len(tokenizer.encode(value, add_special_tokens=False)),
+            "token",
+            {
+                "length_counter": "hf_tokenizer",
+                "length_tokenizer_path": str(Path(tokenizer_path)),
+                "length_tokenizer_id": getattr(tokenizer, "name_or_path", None),
+            },
+        )
+    return (
+        len,
+        "character",
+        {
+            "length_counter": "python_characters",
+            "length_tokenizer_path": None,
+            "length_tokenizer_id": None,
+        },
+    )
+
+
+def _combine_source_metadata(sources: list) -> dict:
+    """只合并当前分块实际包含的来源；不把整节的 ID 全塞给每个子块。"""
+    merged = {
+        key: value for key, value in sources[0].metadata.items()
+        if not key.startswith("_table_") and key != "_heading_source"
+    }
+    from qy_rag.ingestion.image_binding import merge_image_bindings
+    merged["image_bindings"] = merge_image_bindings([source.metadata for source in sources])
+    for field in _SOURCE_LIST_FIELDS:
+        values = [item for source in sources for item in source.metadata.get(field, [])]
+        if field == "bboxes":
+            merged[field] = list({json.dumps(item, sort_keys=True): item for item in values}.values())
+        else:
+            merged[field] = _unique(values)
+    merged["source_spans"] = list({
+        (span.get("element_id"), span.get("start"), span.get("end")): span
+        for source in sources
+        for span in source.metadata.get("source_spans", [])
+        if isinstance(span, dict)
+    }.values())
+    merged["asset_persist_failures"] = list({
+        item["element_id"]: item for source in sources
+        for item in source.metadata.get("asset_persist_failures", [])
+    }.values())
+    return merged
+
+
 def split_documents(documents: list, *, chunk_size: int = 500,
                     chunk_overlap: int = 0, tokenizer_path: str | Path | None = None) -> DocumentBundle:
     """在 LangChain 框架下按结构切块，遵守下面三个不可破坏的约束。
@@ -498,55 +557,13 @@ def split_documents(documents: list, *, chunk_size: int = 500,
     """
     if chunk_size <= 0 or chunk_overlap < 0 or chunk_overlap >= chunk_size:
         raise ValueError("chunk_size must be positive and overlap < chunk_size")
-    tokenizer = None
-    if tokenizer_path is not None and Path(tokenizer_path).is_dir():
-        # tokenizer 只能从本地路径加载，不会意外下载模型文件。
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_path), local_files_only=True)
-        count_value = lambda value: len(tokenizer.encode(value, add_special_tokens=False))
-        size_unit = "token"
-    else:
-        count_value = len
-        size_unit = "character"
+    count_value, size_unit, counter_metadata = _build_length_counter(tokenizer_path)
 
     def measure(value: str, metadata: dict | None = None) -> int:
         embedding_text = embedding_text_for(_doc(value, **(metadata or {}))) or ""
         return count_value(embedding_text)
 
-    counter_metadata = {
-        "length_counter": "hf_tokenizer" if tokenizer else "python_characters",
-        "length_tokenizer_path": str(Path(tokenizer_path)) if tokenizer else None,
-        "length_tokenizer_id": getattr(tokenizer, "name_or_path", None),
-    }
-
-    # 这些字段是列表类型：组合正文片段时必须合并，而不是取某一段的来源。
-    list_fields = ("page_numbers", "page_image_paths", "figure_ids", "cell_ids",
-                   "block_ids", "source_refs", "image_paths", "asset_ref", "bboxes",
-                   "reading_orders", "source_unit_ids")
-
-    def combined_metadata(sources: list) -> dict:
-        """只合并当前分块实际包含的来源；不把整节的 ID 全塞给每个子块。"""
-        merged = {key: value for key, value in sources[0].metadata.items()
-                  if not key.startswith("_table_") and key != "_heading_source"}
-        from qy_rag.ingestion.image_binding import merge_image_bindings
-        merged["image_bindings"] = merge_image_bindings([source.metadata for source in sources])
-        for field in list_fields:
-            values = [item for source in sources for item in source.metadata.get(field, [])]
-            if field == "bboxes":
-                merged[field] = list({json.dumps(item, sort_keys=True): item for item in values}.values())
-            else:
-                merged[field] = _unique(values)
-        merged["source_spans"] = list({
-            (span.get("element_id"), span.get("start"), span.get("end")): span
-            for source in sources
-            for span in source.metadata.get("source_spans", [])
-            if isinstance(span, dict)
-        }.values())
-        merged["asset_persist_failures"] = list({
-            item["element_id"]: item for source in sources
-            for item in source.metadata.get("asset_persist_failures", [])
-        }.values())
-        return merged
+    combined_metadata = _combine_source_metadata
 
     # 章节是正文分组边界；表格/图片按元素身份单独作为一组。
     grouped: dict[str, list] = defaultdict(list)

@@ -3,13 +3,16 @@ from dataclasses import dataclass
 from contextlib import nullcontext
 import json
 from pathlib import Path
-import re
 from collections.abc import Mapping
 from typing import Any
 
 from qy_rag.retrieval.active_releases import (
     IndexScope, IndexScopeValue, active_release_filter, index_generation_condition,
     index_scope_rows, load_active_index_scopes,
+)
+from qy_rag.retrieval.model_matching import (
+    apply_model_score_weights,
+    filter_conflicting_model_candidates,
 )
 from qy_rag.schemas.retrieval import (
     DEFAULT_LAMBDA_MULT, DEFAULT_TOP_K, RetrievalParameters,
@@ -715,13 +718,14 @@ class EvidenceRetriever:
         scope = getattr(embeddings, "request_scope", None)
         with scope() if callable(scope) else nullcontext():
             candidates = self._candidates(question, release_scopes)
-            candidates = _filter_conflicting_model_candidates(question, candidates)
+            candidates = filter_conflicting_model_candidates(question, candidates)
             if self.reranker is not None and candidates:
                 scores = self.reranker.score(question, [c.document.page_content for c in candidates])
                 reranked = sorted(
                     (_Candidate(c.document, float(s)) for c, s in zip(candidates, scores, strict=True)),
                     key=lambda item: item.score, reverse=True,
                 )
+                reranked = apply_model_score_weights(question, reranked, score_cap=1.0)
                 top1 = reranked[0].score
                 if top1 < self.min_rerank_reject_score:
                     selected = []
@@ -733,6 +737,7 @@ class EvidenceRetriever:
                     )
                     selected = [reranked[0], *(c for c in reranked[1:self.k] if c.score >= cutoff)]
             else:
+                candidates = apply_model_score_weights(question, candidates, score_cap=float("inf"))
                 candidate_vectors = self._candidate_vectors(candidates, embeddings)
                 selected = _mmr_select(
                     candidates, embeddings, self.k, self.lambda_mult,
@@ -747,43 +752,6 @@ class EvidenceRetriever:
             window.metadata["retrieval_score"] = candidate.score
             windows.append(window)
         return windows
-
-
-_MODEL_TOKEN_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])(EF|E|F)\s*(?:型机|机型|型)",
-    re.IGNORECASE,
-)
-
-
-def _extract_model_tokens(text: str) -> set[str]:
-    """提取文本中显式出现的设备机型标识（如 EF、E、F），避免 EF 误匹配为 E。"""
-    return {match.group(1).upper() for match in _MODEL_TOKEN_PATTERN.finditer(text or "")}
-
-
-def _filter_conflicting_model_candidates(
-    question: str,
-    candidates: list[_Candidate],
-) -> list[_Candidate]:
-    """当问题明确只指定单一机型时，过滤标题/路径明确属于其他冲突机型的候选。"""
-    query_models = _extract_model_tokens(question)
-    if len(query_models) != 1 or not candidates:
-        return candidates
-    target_model = next(iter(query_models))
-    filtered: list[_Candidate] = []
-    for candidate in candidates:
-        meta = candidate.document.metadata
-        header_text = " ".join(
-            str(part) for part in (
-                meta.get("title") or "",
-                meta.get("source_pdf_name") or "",
-                *(meta.get("heading_path") or ()),
-            ) if part
-        )
-        doc_models = _extract_model_tokens(header_text)
-        if doc_models and target_model not in doc_models:
-            continue
-        filtered.append(candidate)
-    return filtered or candidates
 
 
 def make_retriever(vectorstore, *, parent_store_path: str | Path | None = None, k: int = DEFAULT_TOP_K,

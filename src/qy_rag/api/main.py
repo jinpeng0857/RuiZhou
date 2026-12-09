@@ -110,7 +110,7 @@ async def lifespan(application: FastAPI):
         application.state.answer_model_id = None
 
 
-app = FastAPI(title="qy_rag", version="0.17.36", lifespan=lifespan)
+app = FastAPI(title="qy_rag", version="0.17.40", lifespan=lifespan)
 
 
 @app.get("/", response_class=FileResponse, include_in_schema=False)

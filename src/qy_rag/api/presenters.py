@@ -6,7 +6,6 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from qy_rag.agent.answerer import AnswerBackendError
 from qy_rag.schemas.api import (
     AnswerCitation,
     AnswerDraft,

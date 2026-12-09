@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qy-rag"
-version = "0.17.36"
+version = "0.17.40"
 description = "Local page-level OpenDataLoader + MinerU routing, Qdrant hybrid retrieval, and cited RAG"
 requires-python = ">=3.11,<3.13"
 dependencies = [
@@ -33,11 +33,14 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = ["-m", "not evaluation and not offline_manifest and not real_sample and not postgres"]
+addopts = ["-m", "not evaluation and not offline_manifest and not real_sample and not postgres and not live_llm and not real_pdf"]
 markers = [
   "postgres: tests that connect to the dedicated PostgreSQL test database qy_rag_test",
   "evaluation: tests covering preprocessing and retrieval evaluation runners and schemas",
   "offline_manifest: tests for standalone offline evidence and figure manifest scripts",
   "real_sample: regression tests pinned to real local device PDF samples",
+  "real_pdf: tests that require local real device PDF files to run",
+  "live_llm: tests that invoke live external or local LLM endpoints",
+  "requires_qdrant: tests that require the full qdrant_client / grpc runtime",
   "smoke: environment import and version consistency smoke tests",
 ]

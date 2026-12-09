@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from qy_rag.cli_support import report_cli_error, write_json_report
 from evaluation.answer_quality.evaluate import evaluate_answers
+from evaluation.run_metadata import collect_repro_metadata, guard_baseline_overwrite
 from evaluation.schemas.answer_quality_evaluation import (
     AnswerPredictionSet,
     AnswerQualityGold,
@@ -52,7 +53,10 @@ def evaluate_answers_main(argv: list[str] | None = None) -> int:
             data_dir=arguments.data_dir,
             active_release_ids=active_release_ids,
         )
-        write_json_report(arguments.out, report.model_dump(mode="json"))
+        guard_baseline_overwrite(arguments.out)
+        payload = report.model_dump(mode="json")
+        payload["repro"] = collect_repro_metadata()
+        write_json_report(arguments.out, payload)
     except (OSError, ValueError, ValidationError) as exc:
         return report_cli_error(exc, exit_code=2)
     print(f"answer evaluation report saved: {arguments.out}")

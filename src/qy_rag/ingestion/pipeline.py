@@ -435,6 +435,51 @@ def _select_current_layouts(root: Path, doc_ids: set[str] | None,
     return layouts
 
 
+def _record_chunk_asset_states(
+    state: Any,
+    *,
+    doc_id: str,
+    root: Path,
+    children: list[Any],
+    binding_failures: dict[str, list[dict[str, Any]]],
+    reuse_published: bool,
+    stats: dict[str, Any],
+) -> tuple[set[str], bool]:
+    active_chunk_ids: set[str] = set()
+    has_failures = False
+    for chunk in children:
+        metadata = chunk.metadata
+        chunk_id = metadata["chunk_id"]
+        active_chunk_ids.add(chunk_id)
+        if reuse_published:
+            continue
+        state.save_chunk(chunk)
+        persisted_failures = metadata.get("asset_persist_failures", [])
+        if persisted_failures:
+            has_failures = True
+            state.record_failure(
+                doc_id, chunk_id, "asset_persist", "Asset persistence failed",
+                "AssetPersistenceError", details={"asset_count": len(persisted_failures)})
+            stats["asset_failures"] += len(persisted_failures)
+        else:
+            state.mark_stage_succeeded(doc_id, chunk_id, "asset_persist")
+        missing_refs = [ref for ref in metadata.get("asset_ref", []) if not (root / ref).is_file()]
+        recorded_failures = binding_failures.get(chunk_id, [])
+        if missing_refs or recorded_failures:
+            has_failures = True
+            failed_refs = list(dict.fromkeys(
+                missing_refs + [ref for item in recorded_failures for ref in item["asset_ref"]]))
+            state.record_failure(
+                doc_id, chunk_id, "asset_binding",
+                recorded_failures[0]["failure_reason"] if recorded_failures
+                else "Chunk references missing asset files",
+                "AssetBindingError", details={"asset_count": len(failed_refs)})
+            stats["binding_failures"] += len(failed_refs)
+        else:
+            state.mark_stage_succeeded(doc_id, chunk_id, "asset_binding")
+    return active_chunk_ids, has_failures
+
+
 def run_ingestion(*, data_dir: str | Path = "data", model_path: str | Path = "models/bge-m3",
                   chunk_size: int = 500, chunk_overlap: int = 0,
                   require_cleaned: bool = False,
@@ -483,8 +528,6 @@ def run_ingestion(*, data_dir: str | Path = "data", model_path: str | Path = "mo
                 "tokenizer_path": str(Path(model_path).expanduser().resolve()),
                 "enhancement_settings": selected_enhancement_settings,
             }
-            fingerprint = _chunk_stage_fingerprint(layout, root, payload, model_path,
-                                                  chunk_config)
             _snapshot_legacy_assets(root, doc_id)
             document_record = DocumentRecord.model_validate(payload)
             duplicate_page_groups = detect_duplicate_page_groups(
@@ -549,40 +592,14 @@ def run_ingestion(*, data_dir: str | Path = "data", model_path: str | Path = "mo
                     children_path, parents_path)
             else:
                 active_parent_ids = set()
-            active_chunk_ids = set()
             binding_failures = {}
             for failure in post_chunk_report["binding_failures"]:
                 binding_failures.setdefault(failure["chunk_id"], []).append(failure)
-            for chunk in bundle.children:
-                metadata = chunk.metadata
-                chunk_id = metadata["chunk_id"]
-                active_chunk_ids.add(chunk_id)
-                if reuse_published:
-                    continue
-                state.save_chunk(chunk)
-                persisted_failures = metadata.get("asset_persist_failures", [])
-                if persisted_failures:
-                    document_has_asset_failures = True
-                    state.record_failure(
-                        doc_id, chunk_id, "asset_persist", "Asset persistence failed",
-                        "AssetPersistenceError", details={"asset_count": len(persisted_failures)})
-                    stats["asset_failures"] += len(persisted_failures)
-                else:
-                    state.mark_stage_succeeded(doc_id, chunk_id, "asset_persist")
-                missing_refs = [ref for ref in metadata.get("asset_ref", []) if not (root / ref).is_file()]
-                recorded_failures = binding_failures.get(chunk_id, [])
-                if missing_refs or recorded_failures:
-                    document_has_asset_failures = True
-                    failed_refs = list(dict.fromkeys(
-                        missing_refs + [ref for item in recorded_failures for ref in item["asset_ref"]]))
-                    state.record_failure(
-                        doc_id, chunk_id, "asset_binding",
-                        recorded_failures[0]["failure_reason"] if recorded_failures
-                        else "Chunk references missing asset files",
-                        "AssetBindingError", details={"asset_count": len(failed_refs)})
-                    stats["binding_failures"] += len(failed_refs)
-                else:
-                    state.mark_stage_succeeded(doc_id, chunk_id, "asset_binding")
+            active_chunk_ids, chunk_asset_failures = _record_chunk_asset_states(
+                state, doc_id=doc_id, root=root, children=bundle.children,
+                binding_failures=binding_failures, reuse_published=reuse_published, stats=stats,
+            )
+            document_has_asset_failures |= chunk_asset_failures
             stats["documents"] += 1
             stats["parents"] += len(bundle.parents)
             stats["chunks"] += len(bundle.children)
