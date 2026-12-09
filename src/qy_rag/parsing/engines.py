@@ -1,13 +1,6 @@
 """本地解析引擎启动器。
 OpenDataLoader 先解析整篇 PDF（不启用 hybrid）；当路由判断需要时再执行 MinerU。
-这里负责进程与输出文件，不负责推断文档语义。
-
-原有技术备注（保留供进一步查阅）：
-Local parser engine adapters: OpenDataLoader (primary) and MinerU (targeted).
-
-Adapters only execute a local CLI and hand the raw payload to the existing
-normalizers.  They never call a cloud service.
-"""
+这里负责进程与输出文件，不负责推断文档语义。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -35,11 +28,7 @@ class EngineRun:
 
 
 class OpenDataLoaderEngine:
-    """调用本地 OpenDataLoader（基于 Java 的 PDF 引擎），负责全篇快速初筛。
-    
-    原有技术备注（保留供进一步查阅）：
-    Whole-document structural parse; hybrid mode stays off (local only).
-    """
+    """调用本地 OpenDataLoader（基于 Java 的 PDF 引擎），负责全篇快速初筛。    """
 
     def __init__(self, *, binary: str = "opendataloader-pdf", hybrid: str = "off",
                  table_method: str = "cluster", formats: str = "json,markdown",
@@ -73,11 +62,7 @@ class OpenDataLoaderEngine:
 
 
 class MineruEngine:
-    """当路由发现疑难页面时，负责把完整 PDF 交给本地 MinerU 深度解析。
-    
-    原有技术备注（保留供进一步查阅）：
-    Local MinerU MiddleJson parse used only for pages ODL cannot structure.
-    """
+    """当路由发现疑难页面时，负责把完整 PDF 交给本地 MinerU 深度解析。    """
 
     def __init__(self, *, executable: str = "mineru-kit", tier: str = "basic",
                  timeout: int = 3600, runner: Callable[..., None] | None = None):

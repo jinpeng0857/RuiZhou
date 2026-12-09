@@ -1,10 +1,6 @@
 """Pydantic 数据结构总表。
 物理布局（Page/Block/Table/Cell）是解析器原始证据；逻辑布局（LogicalParagraph/LogicalTable）是可追溯的后处理视图。
-请优先读这里，弄清字段的含义和引用关系。
-
-原有技术备注（保留供进一步查阅）：
-Source-traceable contracts across parsing, chunking, and retrieval.
-"""
+请优先读这里，弄清字段的含义和引用关系。"""
 from typing import Literal
 from pydantic import BaseModel, Field
 
@@ -12,11 +8,7 @@ from pydantic import BaseModel, Field
 # 物理层：以下记录来自某个解析器已经识别到的页面/文字/单元格。
 # 物理层用于溯源；不要为了跨页合并直接覆盖原始文字。
 class LayoutBlockRecord(BaseModel):
-    """单个物理阅读块：类型、页码、顺序、文本、坐标及所属图表引用。
-    
-    原有技术备注（保留供进一步查阅）：
-    A reading-order layout item with coordinates in top-left PDF points.
-    """
+    """单个物理阅读块：类型、页码、顺序、文本、坐标及所属图表引用。    """
     block_id: str
     page_number: int = Field(ge=1)
     reading_order: int = Field(ge=0)  # global document reading order
@@ -36,15 +28,7 @@ class LayoutBlockRecord(BaseModel):
 
 
 class LogicalParagraphRecord(BaseModel):
-    """由多个物理文字块拼出的逻辑段落，保留 source_block_ids 以便回溯。
-    
-    原有技术备注（保留供进一步查阅）：
-    A coherent paragraph assembled from ordered parser text regions.
-    
-        The original LayoutBlockRecord values are never overwritten. A paragraph
-        may cite several blocks and may span adjacent PDF pages.
-        
-    """
+    """由多个物理文字块拼出的逻辑段落，保留 source_block_ids 以便回溯。    """
     paragraph_id: str
     text: str
     source_block_ids: list[str] = Field(default_factory=list)
@@ -55,11 +39,7 @@ class LogicalParagraphRecord(BaseModel):
 
 
 class ParagraphBoundaryRecord(BaseModel):
-    """相邻文本块的边界决定：合并、分开或待人工复核。
-    
-    原有技术备注（保留供进一步查阅）：
-    One explicit decision between adjacent source text fragments.
-    """
+    """相邻文本块的边界决定：合并、分开或待人工复核。    """
     previous_block_id: str
     next_block_id: str
     previous_page: int = Field(ge=1)
@@ -72,11 +52,7 @@ class ParagraphBoundaryRecord(BaseModel):
 
 
 class SectionContentRecord(BaseModel):
-    """一个标题下完整的章节正文，可以跨越多页。
-    
-    原有技术备注（保留供进一步查阅）：
-    Full content below a heading, even when it crosses many pages.
-    """
+    """一个标题下完整的章节正文，可以跨越多页。    """
     section_id: str
     title: str
     page_numbers: list[int] = Field(default_factory=list)
@@ -89,11 +65,7 @@ class SectionContentRecord(BaseModel):
 
 
 class TextPartRecord(BaseModel):
-    """长度受控的检索输入片段，始终保留所依附的段落或章节来源。
-    
-    原有技术备注（保留供进一步查阅）：
-    Token-safe piece; splits never overwrite a logical paragraph or section.
-    """
+    """长度受控的检索输入片段，始终保留所依附的段落或章节来源。    """
     part_id: str
     owner_type: Literal["paragraph", "section"]
     owner_id: str
@@ -114,11 +86,7 @@ class CellImageRecord(BaseModel):
 
 
 class TableCellRecord(BaseModel):
-    """物理表格单元格：记录原始文字、行列号、rowspan/colspan、所属页。
-    
-    原有技术备注（保留供进一步查阅）：
-    One physical/logical table cell, NOT a duplicate for each spanned grid slot.
-    """
+    """物理表格单元格：记录原始文字、行列号、rowspan/colspan、所属页。    """
     cell_id: str
     table_id: str
     page_number: int | None = Field(default=None, ge=1)
@@ -157,11 +125,7 @@ class TableRecord(BaseModel):
 
 
 class TableBoundaryRecord(BaseModel):
-    """两个物理表格间的关系，分别记录是否同表和是否同逻辑行的决定。
-    
-    原有技术备注（保留供进一步查阅）：
-    Independent judgments for table continuity and split-row continuity.
-    """
+    """两个物理表格间的关系，分别记录是否同表和是否同逻辑行的决定。    """
     previous_table_id: str
     next_table_id: str
     previous_page: int = Field(ge=1)
@@ -181,11 +145,7 @@ class TableBoundaryRecord(BaseModel):
 # 逻辑层：把分裂的物理内容视作一个整体，但必须携带原始 source_cell_ids。
 # 可以理解为“同一句话的检索视图”，而不是重新识别 PDF。
 class LogicalTableCellRecord(BaseModel):
-    """可跨物理行／跨页的逻辑单元格，保留全部 source_cell_ids。
-    
-    原有技术备注（保留供进一步查阅）：
-    Virtual cell assembled from one or more *unaltered* physical cells.
-    """
+    """可跨物理行／跨页的逻辑单元格，保留全部 source_cell_ids。    """
     logical_cell_id: str
     row_index: int = Field(ge=0)
     column_index: int = Field(ge=0)

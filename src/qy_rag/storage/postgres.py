@@ -22,6 +22,30 @@ from qy_rag.storage.postgres_schema import (
 from qy_rag.storage.stage_cache import file_sha256
 
 
+_UNREFERENCED_VERSION_CLAUSE = """
+    v.doc_id = ANY(%s)
+    AND NOT EXISTS (SELECT 1 FROM qy_rag.index_publications p WHERE p.doc_id = v.doc_id)
+    AND NOT EXISTS (
+        SELECT 1 FROM qy_rag.qdrant_sync s
+        WHERE s.doc_id = v.doc_id AND s.collection_name <> %s
+          AND s.operation = 'upsert' AND s.status <> 'deleted'
+    )
+"""
+
+_ENQUEUE_SYNC_SQL = """
+    INSERT INTO qy_rag.qdrant_sync
+        (collection_name, point_id, document_version_id, doc_id, chunk_id,
+         operation, status, attempt_count, last_error)
+    SELECT %s, %s, document_version_id, doc_id, chunk_id, 'upsert', 'pending', 0, NULL
+    FROM qy_rag.chunks WHERE doc_id=%s AND chunk_id=%s AND role='child' AND is_current
+    ORDER BY document_version_id DESC LIMIT 1
+    ON CONFLICT (collection_name, point_id) DO UPDATE SET
+        document_version_id=EXCLUDED.document_version_id,
+        operation='upsert', status='pending', attempt_count=0,
+        last_error=NULL, updated_at=now()
+"""
+
+
 class PostgresIngestionStateStore:
     """PostgreSQL catalog and durable ingestion/Qdrant synchronization state."""
 
@@ -676,36 +700,15 @@ class PostgresIngestionStateStore:
                     SET operation = 'delete', status = 'deleted', last_error = NULL, updated_at = now()
                     WHERE collection_name = %s AND doc_id = ANY(%s)
                 """, (self.collection, stale_ids))
-                self.connection.execute("""
-                    UPDATE qy_rag.chunks
-                    SET is_current = FALSE
+                self.connection.execute(f"""
+                    UPDATE qy_rag.chunks SET is_current = FALSE
                     WHERE document_version_id IN (
-                        SELECT v.id FROM qy_rag.document_versions v
-                        WHERE v.doc_id = ANY(%s)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM qy_rag.index_publications p
-                              WHERE p.doc_id = v.doc_id
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM qy_rag.qdrant_sync s
-                              WHERE s.doc_id = v.doc_id AND s.collection_name <> %s
-                                AND s.operation = 'upsert' AND s.status <> 'deleted'
-                          )
+                        SELECT v.id FROM qy_rag.document_versions v WHERE {_UNREFERENCED_VERSION_CLAUSE}
                     )
                 """, (stale_ids, self.collection))
-                self.connection.execute("""
-                    UPDATE qy_rag.document_versions v
-                    SET is_active = FALSE
-                    WHERE v.doc_id = ANY(%s)
-                      AND NOT EXISTS (
-                          SELECT 1 FROM qy_rag.index_publications p
-                          WHERE p.doc_id = v.doc_id
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM qy_rag.qdrant_sync s
-                          WHERE s.doc_id = v.doc_id AND s.collection_name <> %s
-                            AND s.operation = 'upsert' AND s.status <> 'deleted'
-                      )
+                self.connection.execute(f"""
+                    UPDATE qy_rag.document_versions v SET is_active = FALSE
+                    WHERE {_UNREFERENCED_VERSION_CLAUSE}
                 """, (stale_ids, self.collection))
             return stale_ids
         finally:
@@ -745,57 +748,28 @@ class PostgresIngestionStateStore:
         return {row["doc_id"] for row in rows}
 
     def queue_all_current_chunks(self, doc_ids: set[str] | None = None) -> int:
-        chunks = self.list_chunks(role="child")
-        queued = [row for row in chunks if doc_ids is None or row["doc_id"] in doc_ids]
-        params = [
-            (self.collection, stable_point_id(row["doc_id"], row["chunk_id"]),
-             row["doc_id"], row["chunk_id"])
-            for row in queued
-        ]
+        queued = [r for r in self.list_chunks(role="child") if doc_ids is None or r["doc_id"] in doc_ids]
+        params = [(self.collection, stable_point_id(r["doc_id"], r["chunk_id"]), r["doc_id"], r["chunk_id"])
+                  for r in queued]
         if params:
             with self._transaction(), self.connection.cursor() as cur:
-                cur.executemany("""
-                    INSERT INTO qy_rag.qdrant_sync
-                        (collection_name, point_id, document_version_id, doc_id, chunk_id,
-                         operation, status, attempt_count, last_error)
-                    SELECT %s, %s, document_version_id, doc_id, chunk_id,
-                           'upsert', 'pending', 0, NULL
-                    FROM qy_rag.chunks WHERE doc_id=%s AND chunk_id=%s AND role='child' AND is_current
-                    ORDER BY document_version_id DESC LIMIT 1
-                    ON CONFLICT (collection_name, point_id) DO UPDATE SET
-                        operation='upsert', status='pending', attempt_count=0,
-                        last_error=NULL, updated_at=now()
-                """, params)
+                cur.executemany(_ENQUEUE_SYNC_SQL, params)
         return len(queued)
 
     def enqueue_unverified_chunks(self, doc_ids: set[str] | None = None) -> int:
-        chunks = self.list_chunks(role="child")
-        if doc_ids is not None:
-            chunks = [chunk for chunk in chunks if chunk["doc_id"] in doc_ids]
+        chunks = [c for c in self.list_chunks(role="child") if doc_ids is None or c["doc_id"] in doc_ids]
         queued_ids = set()
         with self._transaction():
             for chunk in chunks:
                 point_id = stable_point_id(chunk["doc_id"], chunk["chunk_id"])
-                status = self.connection.execute("""
-                    SELECT status FROM qy_rag.qdrant_sync
-                    WHERE collection_name=%s AND point_id=%s
-                """, (self.collection, point_id)).fetchone()
+                status = self.connection.execute(
+                    "SELECT status FROM qy_rag.qdrant_sync WHERE collection_name=%s AND point_id=%s",
+                    (self.collection, point_id),
+                ).fetchone()
                 if status and status["status"] != "unverified":
                     continue
-                self.connection.execute("""
-                    INSERT INTO qy_rag.qdrant_sync
-                        (collection_name, point_id, document_version_id, doc_id, chunk_id,
-                         operation, status, attempt_count, last_error)
-                    SELECT %s, %s, document_version_id, doc_id, chunk_id,
-                           'upsert', 'pending', 0, NULL
-                    FROM qy_rag.chunks WHERE doc_id=%s AND chunk_id=%s
-                        AND role='child' AND is_current
-                    ORDER BY document_version_id DESC LIMIT 1
-                    ON CONFLICT (collection_name, point_id) DO UPDATE SET
-                        document_version_id=EXCLUDED.document_version_id,
-                        operation='upsert', status='pending', attempt_count=0,
-                        last_error=NULL, updated_at=now()
-                """, (self.collection, point_id, chunk["doc_id"], chunk["chunk_id"]))
+                self.connection.execute(_ENQUEUE_SYNC_SQL,
+                                        (self.collection, point_id, chunk["doc_id"], chunk["chunk_id"]))
                 queued_ids.add(point_id)
         return len(queued_ids)
 
@@ -918,27 +892,25 @@ class PostgresIngestionStateStore:
                 last_error=NULL, updated_at=now()
         """, (version_id, doc_id, chunk_id, doc_id, chunk_id))
 
-    def remove_stale_chunks(self, doc_id: str, active_chunk_ids: set[str]) -> None:
+    def _remove_stale_role(self, doc_id: str, role: str, active_ids: set[str], *,
+                           queue_delete: bool) -> None:
         version_id = self._version_id(doc_id)
         with self._transaction():
-            stale_ids = self._stale_chunk_ids(version_id, doc_id, "child", active_chunk_ids)
+            stale_ids = self._stale_chunk_ids(version_id, doc_id, role, active_ids)
             if stale_ids:
                 self.connection.execute("""
                     UPDATE qy_rag.chunks SET is_current=FALSE, status='superseded', updated_at=now()
-                    WHERE document_version_id=%s AND doc_id=%s AND role='child' AND chunk_id=ANY(%s)
-                """, (version_id, doc_id, stale_ids))
-            for chunk_id in stale_ids:
-                self._queue_delete_sync(version_id, doc_id, chunk_id)
+                    WHERE document_version_id=%s AND doc_id=%s AND role=%s AND chunk_id=ANY(%s)
+                """, (version_id, doc_id, role, stale_ids))
+            if queue_delete:
+                for chunk_id in stale_ids:
+                    self._queue_delete_sync(version_id, doc_id, chunk_id)
+
+    def remove_stale_chunks(self, doc_id: str, active_chunk_ids: set[str]) -> None:
+        self._remove_stale_role(doc_id, "child", active_chunk_ids, queue_delete=True)
 
     def remove_stale_parents(self, doc_id: str, active_parent_ids: set[str]) -> None:
-        version_id = self._version_id(doc_id)
-        with self._transaction():
-            stale_ids = self._stale_chunk_ids(version_id, doc_id, "parent", active_parent_ids)
-            if stale_ids:
-                self.connection.execute("""
-                    UPDATE qy_rag.chunks SET is_current=FALSE, status='superseded', updated_at=now()
-                    WHERE document_version_id=%s AND doc_id=%s AND role='parent' AND chunk_id=ANY(%s)
-                """, (version_id, doc_id, stale_ids))
+        self._remove_stale_role(doc_id, "parent", active_parent_ids, queue_delete=False)
 
     def mark_reconcile_succeeded(self, doc_id: str) -> None:
         with self._transaction():

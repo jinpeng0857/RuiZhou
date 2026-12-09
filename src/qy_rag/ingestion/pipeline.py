@@ -1,8 +1,4 @@
-"""统一入库入口：读取解析 JSON，构造 LangChain 文档，生成并落盘检索块。
-
-    原有技术备注（保留供进一步查阅）：
-LangChain-first pipeline; parser execution remains isolated.
-"""
+"""统一入库入口：读取解析 JSON，构造 LangChain 文档，生成并落盘检索块。"""
 import os
 import shutil
 from contextlib import ExitStack, contextmanager

@@ -1,13 +1,6 @@
 """段落跨块／跨页恢复的规则管线。
 先记录每条相邻边界的“合并、分开、待复核”，再根据决定构建逻辑段落与章节文本。
-原始物理块不被覆盖。
-
-原有技术备注（保留供进一步查阅）：
-Two-pass paragraph restoration: detect independently, decide boundaries, then merge.
-
-No PDF text is modified. `review` means *do not merge yet*, and can later be
-resolved by a manual review.
-"""
+原始物理块不被覆盖。"""
 from __future__ import annotations
 
 from qy_rag.ingestion.text_assembly import _is_continuation, _join_text, reflow_within_block
@@ -46,11 +39,7 @@ def _between_blocks(record: DocumentRecord):
 
 def _border_case(previous: LayoutBlockRecord, following: LayoutBlockRecord,
                  pages: dict[int, tuple[float, float]]) -> tuple[str, str]:
-    """依据位置和文字证据判定两块应合并、分开还是待复核，并给出明确理由。
-    
-    原有技术备注（保留供进一步查阅）：
-    Return join/separate/review with a traceable reason, not a hidden guess.
-    """
+    """依据位置和文字证据判定两块应合并、分开还是待复核，并给出明确理由。    """
     a, b = reflow_within_block(previous.text), reflow_within_block(following.text)
     if previous.source_ref and previous.source_ref == following.source_ref:
         return "join", "same_source_element"
@@ -113,14 +102,7 @@ def _append_block_to_paragraph(paragraph: LogicalParagraphRecord,
 def restore_paragraphs(record: DocumentRecord, *, join_cross_page: bool = True,
                        join_same_page: bool = True,
                        preserve_reviewed: bool = True) -> list[LogicalParagraphRecord]:
-    """根据已记录的边界决定组合逻辑段落，可跨越页面边界并保留来源。
-    
-    原有技术备注（保留供进一步查阅）：
-    Pass 2: apply explicitly stored decisions and construct logical paragraphs.
-    
-        Preserve manual decisions only; automatic decisions are recomputed.
-        
-    """
+    """根据已记录的边界决定组合逻辑段落，可跨越页面边界并保留来源。    """
     prior = {(b.previous_block_id, b.next_block_id): b for b in record.paragraph_boundaries}
     candidates = detect_paragraph_boundaries(record)
     for boundary in candidates:
@@ -181,15 +163,7 @@ def restore_paragraphs(record: DocumentRecord, *, join_cross_page: bool = True,
 
 
 def assemble_section_contents(record: DocumentRecord) -> list[SectionContentRecord]:
-    """把同一标题下的逻辑段落汇总为完整章节，不受换页限制。
-    
-    原有技术备注（保留供进一步查阅）：
-    Build full heading contents independent of page boundaries.
-    
-        Each section includes all descendant subsections in `full_text`, while
-        `direct_text` contains only content directly under this heading.
-        
-    """
+    """把同一标题下的逻辑段落汇总为完整章节，不受换页限制。    """
     sections = {s.section_id: s for s in record.sections}
     parents = {s.section_id: s.parent_section_id for s in record.sections}
     by_first_block = {p.source_block_ids[0]: p for p in record.paragraphs if p.source_block_ids}
@@ -292,11 +266,7 @@ def assemble_section_contents(record: DocumentRecord) -> list[SectionContentReco
 def rebuild_text_views(record: DocumentRecord, *, join_cross_page: bool = True,
                        join_same_page: bool = True,
                        overwrite_empty_pages: bool = False) -> DocumentRecord:
-    """统一重建段落边界、逻辑段落和章节文本，避免旧视图与新判定不一致。
-    
-    原有技术备注（保留供进一步查阅）：
-    Recompute all logical outputs after any boundary decision changes.
-    """
+    """统一重建段落边界、逻辑段落和章节文本，避免旧视图与新判定不一致。    """
     from qy_rag.ingestion.text_assembly import assemble_reading_text, assemble_page_texts
     restore_paragraphs(record, join_cross_page=join_cross_page, join_same_page=join_same_page)
     assemble_section_contents(record)

@@ -1,9 +1,5 @@
 """命令行检索入口：使用 LangGraph + Qdrant 返回已索引的证据窗口。
-运行前须完成切块、向量化与索引。
-
-原有技术备注（保留供进一步查阅）：
-Retrieve source-grounded excerpts using LangGraph (no generative model in V1).
-"""
+运行前须完成切块、向量化与索引。"""
 from __future__ import annotations
 import argparse
 import json

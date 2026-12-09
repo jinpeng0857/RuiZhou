@@ -7,13 +7,48 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
+import os
 from pathlib import Path
 from threading import Lock
+from urllib.parse import urlparse
 
+import httpx
 from langchain_core.embeddings import Embeddings
 
 
 _MMR_VECTOR_CACHE_SIZE = 512
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _normalize_model_server_url(raw: str) -> str:
+    url = raw.strip().rstrip("/")
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    if parsed.scheme == "http" and (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
+        raise ValueError("QY_RAG_MODEL_SERVER_URL 仅允许 HTTPS 或 localhost/127.0.0.1 HTTP")
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported model server URL scheme: {parsed.scheme}")
+    return url
+
+
+class _RemoteModelServerEmbeddings(Embeddings):
+    """通过本地常驻模型服务 /embed 接口获取向量。"""
+
+    def __init__(self, base_url: str, *, timeout: float = 120.0):
+        self._base_url = _normalize_model_server_url(base_url)
+        self._client = httpx.Client(timeout=timeout)
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        resp = self._client.post(f"{self._base_url}/embed", json={"texts": list(texts)})
+        resp.raise_for_status()
+        return resp.json()["vectors"]
+
+    def embed_query(self, text: str) -> list[float]:
+        vectors = self.embed_documents([text])
+        return vectors[0]
 
 
 class _LocalSentenceTransformerEmbeddings(Embeddings):
@@ -51,10 +86,25 @@ class BgeM3Embedder:
             return "not-recorded"
         return f"config-sha256:{hashlib.sha256(config_path.read_bytes()).hexdigest()[:12]}"
 
-    def __init__(self, model_path: str | Path = "models/bge-m3", *, device: str = "cpu"):
-        """根据本地 model_path 加载编码模型；是否使用 GPU 由下游配置决定。
-        """
+    def __init__(
+        self,
+        model_path: str | Path = "models/bge-m3",
+        *,
+        device: str = "cpu",
+        model_server_url: str | None = None,
+    ):
+        """根据本地 model_path 或常驻模型服务加载编码模型。"""
         self.model_path = Path(model_path).expanduser().resolve()
+        server_url = (
+            os.getenv("QY_RAG_MODEL_SERVER_URL", "")
+            if model_server_url is None
+            else model_server_url
+        )
+        normalized_url = _normalize_model_server_url(server_url)
+        if normalized_url:
+            self.model_version = self.config_version(self.model_path)
+            self.embeddings = _RemoteModelServerEmbeddings(normalized_url)
+            return
         config_path = self.model_path / "config.json"
         if not config_path.is_file():
             raise FileNotFoundError(f"Download BGE-M3 weights locally first: {self.model_path}")

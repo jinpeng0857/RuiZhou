@@ -292,47 +292,41 @@ def _repair_unambiguous_mojibake(value: str) -> tuple[str, bool]:
     return (fixed, True) if fixed != value else (value, False)
 
 
-def normalize_text(value: str) -> tuple[str, list[str]]:
-    """统一文字中的空白/控制字符，并报告**不能确信修复**的乱码。
-
-    处理：NFC、CRLF、NBSP/全角空格、制表符、零宽垃圾、重复空行。
-    保留：圈号②⑤、上下标、单位 μm、汉字、数学符号、正常换行。
-    不做：把 U+FFFD/未知私有区字符猜成汉字或批量删掉。
-    """
-    value = unicodedata.normalize("NFC", value or "")
-    value, fixed = _repair_unambiguous_mojibake(value)
-    issues = ["repaired_mojibake"] if fixed else []
-    value = normalize_fullwidth_alnum(value)
-    value = value.replace("\r\n", "\n").replace("\r", "\n")
-    value = value.replace("\u00a0", " ").replace("\u3000", " ")
-    value = value.replace("\u200b", "").replace("\ufeff", "")
-    # 清除无显示作用的 C0/C1 控制字符；保留换行和制表符稍后归一。
-    value = "".join(ch for ch in value if ch in ("\n", "\t") or
-                    unicodedata.category(ch) != "Cc")
-    value = re.sub(r"[ \t\v\f]+", " ", value)
-    value = re.sub(r" *\n *", "\n", value)
-    value = re.sub(r"\n{3,}", "\n\n", value).strip()
+def _detect_text_issues(value: str) -> list[str]:
+    issues = []
     if "\ufffd" in value:
         issues.append("unresolved_replacement_character")
     if any(unicodedata.category(ch) == "Co" for ch in value):
         issues.append("unresolved_private_use_character")
     if _MOJIBAKE_HINT.search(value):
         issues.append("suspected_mojibake")
+    return issues
+
+
+def normalize_text(value: str) -> tuple[str, list[str]]:
+    """统一文字中的空白/控制字符，并报告**不能确信修复**的乱码。"""
+    value = unicodedata.normalize("NFC", value or "")
+    value, fixed = _repair_unambiguous_mojibake(value)
+    issues = ["repaired_mojibake"] if fixed else []
+    value = normalize_fullwidth_alnum(value)
+    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    value = value.replace("\u00a0", " ").replace("\u3000", " ").replace("\u200b", "").replace("\ufeff", "")
+    # 清除无显示作用的 C0/C1 控制字符；保留换行和制表符稍后归一。
+    value = "".join(ch for ch in value if ch in ("\n", "\t") or unicodedata.category(ch) != "Cc")
+    value = re.sub(r"[ \t\v\f]+", " ", value)
+    value = re.sub(r" *\n *", "\n", value)
+    value = re.sub(r"\n{3,}", "\n\n", value).strip()
+    issues.extend(_detect_text_issues(value))
     return value, issues
 
 
 def normalize_verbatim_text(value: str) -> tuple[str, list[str]]:
     """Normalize line endings while preserving code characters and spacing."""
     value = (value or "").replace("\r\n", "\n").replace("\r", "\n")
-    issues = []
-    if any(unicodedata.category(ch) == "Cc" and ch not in ("\n", "\t") for ch in value):
-        issues.append("unresolved_control_character")
-    if "\ufffd" in value:
-        issues.append("unresolved_replacement_character")
-    if any(unicodedata.category(ch) == "Co" for ch in value):
-        issues.append("unresolved_private_use_character")
-    if _MOJIBAKE_HINT.search(value):
-        issues.append("suspected_mojibake")
+    issues = (["unresolved_control_character"]
+              if any(unicodedata.category(ch) == "Cc" and ch not in ("\n", "\t") for ch in value)
+              else [])
+    issues.extend(_detect_text_issues(value))
     return value, issues
 
 
@@ -356,23 +350,33 @@ def _critical_token_changes(before: str, after: str) -> list[str]:
                   if pattern.findall(normalized_before) != pattern.findall(normalized_after))
 
 
+def _record_critical_content_change(
+        report: CleaningReport, *, source_type: str, source_id: str,
+        page_number: int | None, before: str, proposed_after: str,
+        changed_categories: list[str]) -> None:
+    report.review_candidates.append({
+        "candidate_type": "critical_content_change", "source_type": source_type,
+        "source_id": source_id, "page_number": page_number,
+        "before": before, "proposed_after": proposed_after,
+        "changed_categories": changed_categories,
+    })
+    report.anomalies.append({
+        "source_type": source_type, "source_id": source_id,
+        "page_number": str(page_number or 0), "code": "critical_content_changed",
+        "sample": before[:80],
+    })
+
+
 def _normalize_text_field(value: str, report: CleaningReport, source_type: str,
                           source_id: str, page_number: int | None) -> str:
     proposed, issues = normalize_text(value)
     changed_categories = _critical_token_changes(value, proposed)
     after = value if changed_categories else proposed
     if changed_categories:
-        report.review_candidates.append({
-            "candidate_type": "critical_content_change", "source_type": source_type,
-            "source_id": source_id, "page_number": page_number,
-            "before": value, "proposed_after": proposed,
-            "changed_categories": changed_categories,
-        })
-        report.anomalies.append({
-            "source_type": source_type, "source_id": source_id,
-            "page_number": str(page_number or 0), "code": "critical_content_changed",
-            "sample": value[:80],
-        })
+        _record_critical_content_change(
+            report, source_type=source_type, source_id=source_id,
+            page_number=page_number, before=value, proposed_after=proposed,
+            changed_categories=changed_categories)
         issues = [issue for issue in issues if issue != "repaired_mojibake"]
     _record_text_normalization(report, source_type=source_type, source_id=source_id,
                                page_number=page_number, before=value, after=after,
@@ -385,17 +389,10 @@ def _normalize_recovery_source(page: PageRecord, report: CleaningReport) -> str:
     changed_categories = _critical_token_changes(page.clean_text, proposed)
     if not changed_categories:
         return proposed
-    report.review_candidates.append({
-        "candidate_type": "critical_content_change", "source_type": "page_clean_text",
-        "source_id": f"page:{page.page_number}", "page_number": page.page_number,
-        "before": page.clean_text, "proposed_after": proposed,
-        "changed_categories": changed_categories,
-    })
-    report.anomalies.append({
-        "source_type": "page_clean_text", "source_id": f"page:{page.page_number}",
-        "page_number": str(page.page_number), "code": "critical_content_changed",
-        "sample": page.clean_text[:80],
-    })
+    _record_critical_content_change(
+        report, source_type="page_clean_text", source_id=f"page:{page.page_number}",
+        page_number=page.page_number, before=page.clean_text,
+        proposed_after=proposed, changed_categories=changed_categories)
     return page.clean_text
 
 
@@ -524,16 +521,13 @@ _CAD_TITLE_BLOCK_LABELS = frozenset({
 
 def _detect_cad_title_block_furniture(record: DocumentRecord) -> dict[str, str]:
     """识别单页或多页 CAD 工程图纸中的纯签审图框标签，避免污染正文块。"""
-    removals: dict[str, str] = {}
-    for block in record.layout_blocks:
-        if block.kind not in {"paragraph", "text"}:
-            continue
-        normalized = " ".join((block.text or "").split())
-        if not normalized or len(normalized) > 40:
-            continue
-        if normalized in _CAD_TITLE_BLOCK_LABELS:
-            removals[block.block_id] = "cad_title_block_label"
-    return removals
+    return {
+        b.block_id: "cad_title_block_label"
+        for b in record.layout_blocks
+        if b.kind in {"paragraph", "text"}
+        and (norm := " ".join((b.text or "").split()))
+        and len(norm) <= 40 and norm in _CAD_TITLE_BLOCK_LABELS
+    }
 
 
 def _normalize_document_title(record: DocumentRecord, report: CleaningReport) -> None:
@@ -805,34 +799,18 @@ def _normalize_block_bboxes(cleaned: DocumentRecord, report: CleaningReport) -> 
                                              "before": before, "after": points})
 
 
-def _record_table_cell_token_review(cell: TableCellRecord, report: CleaningReport,
-                                    changed_categories: list[str]) -> None:
-    report.review_candidates.append({
-        "candidate_type": "critical_content_change",
-        "source_type": "table_cell_normalized_text",
-        "source_id": cell.cell_id,
-        "page_number": cell.page_number,
-        "before": cell.text,
-        "proposed_after": cell.normalized_text,
-        "changed_categories": changed_categories,
-    })
-    report.anomalies.append({
-        "source_type": "table_cell_normalized_text", "source_id": cell.cell_id,
-        "page_number": str(cell.page_number or 0), "code": "critical_content_changed",
-        "sample": cell.text[:80],
-    })
-
-
 def _normalize_table_cell(cell: TableCellRecord, report: CleaningReport) -> None:
     existing = cell.normalized_text
     changed_categories = _critical_token_changes(cell.text, existing)
     if existing and changed_categories:
-        _record_table_cell_token_review(cell, report, changed_categories)
+        _record_critical_content_change(
+            report, source_type="table_cell_normalized_text", source_id=cell.cell_id,
+            page_number=cell.page_number, before=cell.text,
+            proposed_after=cell.normalized_text, changed_categories=changed_categories)
         normalized_text = cell.text
     else:
         normalized_text = _normalize_text_field(
-            cell.text, report, "table_cell_normalized_text", cell.cell_id,
-            cell.page_number)
+            cell.text, report, "table_cell_normalized_text", cell.cell_id, cell.page_number)
     if existing and existing != normalized_text:
         report.changed_text.append({
             "source_type": "table_cell_existing_normalized_text",
@@ -851,9 +829,8 @@ def _normalize_table_text(cleaned: DocumentRecord, report: CleaningReport) -> No
             _normalize_table_cell(cell, report)
     for logical in cleaned.logical_tables:
         for cell in logical.cells:
-            before = cell.text
             cell.text = _normalize_text_field(
-                before, report, "logical_table_cell", cell.logical_cell_id,
+                cell.text, report, "logical_table_cell", cell.logical_cell_id,
                 cell.page_numbers[0] if cell.page_numbers else None)
 
 

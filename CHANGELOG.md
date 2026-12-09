@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.17.45
+- **脚本清理**：清理 `scripts/` 下 16 个无用、一次性或功能重复的脚本，仅保留 18 个核心流水线、服务、查询与运维入口脚本。
+
+## v0.17.44
+- **等价重构 Batch 2**：对 `parsing/`（`router.py`、`normalize.py`）、`ingestion/`（`layout_cleaning.py`、`assets.py`、`chunk_pipeline.py`、`structured_chunking.py`）、`storage/postgres.py`、`retrieval/qdrant_store.py` 8 个核心大文件执行行为等价去重与精简。
+
+## v0.17.43
+- **等价重构 Batch 1**：清理生产代码与脚本 docstring 中的历史冗余双语备注段落。
+
+## v0.17.42
+- **本地常驻模型服务**：新增 `src/qy_rag/serving/model_server.py` 与 `scripts/run_model_server.py`（默认 `127.0.0.1:8001`，提供 `/health`、`/embed`、`/rerank`），支持通过 `QY_RAG_MODEL_SERVER_URL` 复用常驻的 BGE-M3 与 BGE-Reranker 模型以消除冷启动；`CrossEncoderReranker` 新增 `warmup()`。
+
 ## v0.17.41
 - **依赖补齐**：在 `pyproject.toml` 与 `requirements.txt` 中补齐 `markdown-it-py`、`openpyxl`、`fastembed` 与 `psycopg[binary]`；从 `requirements.txt` 移除默认安装的 `mineru` 及失效的 `requirements-mineru.txt` 注释引用。
 - **Wiki 入库门禁**：`src/qy_rag/ingestion/pdf_discovery.py` 的 `discover_documents()` 增加 `is_verified_markdown()` 校验，仅允许 Frontmatter 声明 `status: verified` 的 Markdown Wiki 纳入解析与入库，自动过滤 `draft` 草稿。

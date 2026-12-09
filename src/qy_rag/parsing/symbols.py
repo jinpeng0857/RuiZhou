@@ -1,14 +1,6 @@
 """特殊圈号的字体感知恢复。
 先从原始 PDF 的字体跨度验证 Wingdings 映射，再替换已确认的私有区字符。
-不会全局猜测所有 Unicode 私有区字符。
-
-原有技术备注（保留供进一步查阅）：
-Font-aware correction of verified PDF private-use glyphs.
-
-Do not apply NFKC to numbered symbols: ① and ⑴ are distinct evidence.
-The mapping below is deliberately narrow and only enabled for matching
-Wingdings spans in the original PDF, never for arbitrary PUA text.
-"""
+不会全局猜测所有 Unicode 私有区字符。"""
 from __future__ import annotations
 
 from pathlib import Path

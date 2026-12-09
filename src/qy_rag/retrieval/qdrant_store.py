@@ -208,9 +208,8 @@ class QdrantChunkStore:
         )
 
     def _sparse_embedder(self):
-        from langchain_qdrant import FastEmbedSparse
         if not hasattr(self, "sparse_embedding"):
-            self.sparse_embedding = FastEmbedSparse(model_name="Qdrant/bm25")
+            self.sparse_embedding = self._sparse_encoder()
         return self.sparse_embedding
 
     @staticmethod
@@ -564,32 +563,31 @@ class QdrantChunkStore:
         return self._classify_candidates(candidates, existing, total, summary,
                                          keep_by_doc, failed_docs, progress_callback)
 
+    @staticmethod
+    def _payload_without_timestamp(payload: dict | None) -> dict:
+        return {k: v for k, v in (payload or {}).items() if k != "ingested_at"}
+
     def _classify_candidates(self, candidates: list[_PreparedChunk], existing: dict[str, Any],
                              total: int, summary: dict[str, Any],
                              keep_by_doc: dict[str, set[str]], failed_docs: set[str],
                              progress_callback: Callable | None) -> list[_PreparedChunk]:
-        pending = []
-        reused = []
+        pending, reused = [], []
         for item in candidates:
             current = existing.get(item.point_id)
-            if current and item.payload.get("index_generation") is not None:
-                previous_payload = {key: value for key, value in (current.payload or {}).items()
-                                    if key != "ingested_at"}
-                expected_payload = {key: value for key, value in item.payload.items()
-                                    if key != "ingested_at"}
-                if previous_payload != expected_payload:
-                    self._fail_item(
-                        item, "vector_upsert",
-                        ValueError("Changed point payload requires a new index generation"),
-                        summary, failed_docs, total, progress_callback)
-                    continue
+            if (current and item.payload.get("index_generation") is not None
+                    and self._payload_without_timestamp(current.payload)
+                    != self._payload_without_timestamp(item.payload)):
+                self._fail_item(
+                    item, "vector_upsert",
+                    ValueError("Changed point payload requires a new index generation"),
+                    summary, failed_docs, total, progress_callback)
+                continue
             if (current and self._has_index_vectors(current.vector)
                     and (current.payload or {}).get("embedding_hash") == item.embedding_hash):
                 self._reuse_existing(item, current, total, summary, keep_by_doc,
                                      failed_docs, progress_callback)
                 reused.append((item.doc_id, item.chunk_id))
                 continue
-
             try:
                 if self.checkpoint_store:
                     item.checkpoint = self.checkpoint_store.get(
@@ -606,11 +604,8 @@ class QdrantChunkStore:
                         summary: dict[str, Any], keep_by_doc: dict[str, set[str]],
                         failed_docs: set[str], progress_callback: Callable | None) -> None:
         try:
-            previous_payload = dict(current.payload or {})
-            current_payload = dict(item.payload)
-            previous_payload.pop("ingested_at", None)
-            current_payload.pop("ingested_at", None)
-            if previous_payload != current_payload:
+            if (self._payload_without_timestamp(current.payload)
+                    != self._payload_without_timestamp(item.payload)):
                 self._replace_payload(item.point_id, item.payload)
                 summary["updated"] += 1
             else:

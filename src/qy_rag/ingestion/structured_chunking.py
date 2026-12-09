@@ -86,28 +86,37 @@ class _FigureView:
     related_figures: list[FigureRecord]
 
 
+def _trimmed_span(element_id: str, text: str, **extra) -> dict[str, Any]:
+    return {"element_id": element_id, "start": len(text) - len(text.lstrip()),
+            "end": len(text.rstrip()), **extra}
+
+
+def _dedupe_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return list({(s["element_id"], s["start"], s["end"]): s for s in spans}.values())
+
+
+def _section_ancestry(by_id: dict[str, Any], section: Any) -> list[Any]:
+    family, seen, current = [], set(), section
+    while current and current.section_id not in seen:
+        seen.add(current.section_id)
+        family.append(current)
+        current = by_id.get(current.parent_section_id)
+    family.reverse()
+    return family
+
+
 def _section_info(record: DocumentRecord, block: LayoutBlockRecord, stack: list[tuple[int, str, str]]):
     """确定当前块所属的最具体标题路径，不只记录最后一级标题。"""
     by_id = {s.section_id: s for s in record.sections}
     section = by_id.get(block.section_id)
     if section:
-        # 如果清洗阶段已明确写了所属章节，优先沿栈定位它；标题 parent_id 不完整时也能工作。
         for index, (_, section_id, _) in enumerate(stack):
             if section_id == section.section_id:
                 selected = stack[:index + 1]
-                return section.section_id, [title for _, _, title in selected], [lv for lv, _, _ in selected]
-        # 当某些解析块无对应的标题事件时，沿 parent_section_id 链补全。
-        family, seen = [], set()
-        current = section
-        while current and current.section_id not in seen:
-            seen.add(current.section_id)
-            family.append(current)
-            current = by_id.get(current.parent_section_id)
-        family.reverse()
+                return section.section_id, [t for _, _, t in selected], [lv for lv, _, _ in selected]
+        family = _section_ancestry(by_id, section)
         if len(family) > 1:
             return section.section_id, [item.title for item in family], [item.level for item in family]
-    if section:
-        # 哪怕缺少标题事件，也不能把明确归属 s3 的正文错误塞进上一个 s2。
         return section.section_id, [section.title], [section.level]
     if stack:
         return stack[-1][1], [item[2] for item in stack], [item[0] for item in stack]
@@ -118,28 +127,18 @@ def _page_section_info(record: DocumentRecord, page_no: int
                        ) -> tuple[str, list[str], list[int], list[str]]:
     heading_order = {block.block_id: block.reading_order for block in record.layout_blocks}
     section = max((item for item in record.sections if item.page_number <= page_no),
-                  key=lambda item: (item.page_number,
-                                   heading_order.get(item.heading_block_id, -1)),
+                  key=lambda item: (item.page_number, heading_order.get(item.heading_block_id, -1)),
                   default=None)
     if section is None:
         return "__document__", ([record.title] if record.title else []), [], []
-    anchor = LayoutBlockRecord(
-        block_id=f"vector-page:{page_no}", page_number=page_no,
-        reading_order=0, page_order=0, kind="picture", label="picture",
-        section_id=section.section_id)
-    section_id, headings, levels = _section_info(record, anchor, [])
-    sections_by_id = {item.section_id: item for item in record.sections}
+    by_id = {item.section_id: item for item in record.sections}
     layout_block_ids = {block.block_id for block in record.layout_blocks}
-    family = []
-    current = section
-    seen: set[str] = set()
-    while current and current.section_id not in seen:
-        seen.add(current.section_id)
-        family.append(current)
-        current = sections_by_id.get(current.parent_section_id)
-    heading_block_ids = [item.heading_block_id for item in reversed(family)
+    family = _section_ancestry(by_id, section)
+    headings = [item.title for item in family]
+    levels = [item.level for item in family]
+    heading_block_ids = [item.heading_block_id for item in family
                          if item.heading_block_id in layout_block_ids]
-    return section_id, headings, levels, heading_block_ids
+    return section.section_id, headings, levels, heading_block_ids
 
 
 _NOISE_CAD_TITLE = re.compile(r"^(?:model|layout\s*\d*|模型|布局\s*\d*)$", re.IGNORECASE)
@@ -252,11 +251,7 @@ def _render_figure_document(record: DocumentRecord, view: _FigureView,
     metadata["source_unit_ids"] = _unique([
         *figure_ids, *([anchor.block_id] if view.has_layout_block else [])])
     if view.has_layout_block and view.block_text:
-        metadata["source_spans"] = [{
-            "element_id": anchor.block_id,
-            "start": len(anchor.text) - len(anchor.text.lstrip()),
-            "end": len(anchor.text.rstrip()),
-        }]
+        metadata["source_spans"] = [_trimmed_span(anchor.block_id, anchor.text)]
     content_text = _append_asset_markdown(semantic_text, asset_refs)
     if not assets and not semantic_text:
         content_text = f"图片：{figure.figure_id}"
@@ -267,16 +262,12 @@ def _vector_page_documents(record: DocumentRecord, assets: AssetBundle | None) -
     if assets is None:
         return []
     represented_ids = {figure.figure_id for figure in record.figures}
-    vector_ids = [asset["figure_id"] for asset in assets.records
-                  if asset.get("render_method") == "pymupdf_page"
-                  and asset.get("figure_id") not in represented_ids]
-    documents = []
-    assets_by_id = {asset["figure_id"]: asset for asset in assets.records
-                    if asset.get("figure_id") in vector_ids}
-    for figure_id in vector_ids:
-        asset = assets_by_id[figure_id]
-        documents.append(_vector_page_document(record, assets, figure_id))
-    return documents
+    return [
+        _vector_page_document(record, assets, asset["figure_id"])
+        for asset in assets.records
+        if asset.get("render_method") == "pymupdf_page"
+        and asset.get("figure_id") not in represented_ids
+    ]
 
 
 def _vector_page_document(record: DocumentRecord, assets: AssetBundle,
@@ -562,10 +553,7 @@ def _render_table(record: DocumentRecord, *, view, physical_cells: dict[str, Tab
                 "asset_persist_failures": _asset_failures(assets, row_cell_ids),
             }
             if row_source_spans:
-                row_metadata["source_spans"] = list({
-                    (span["element_id"], span["start"], span["end"]): span
-                    for span in row_source_spans
-                }.values())
+                row_metadata["source_spans"] = _dedupe_spans(row_source_spans)
             segment = {"row_index": row_index, "text": row_text, "metadata": row_metadata}
             (header_segments if row_index in header_rows else row_segments).append(segment)
     # 表格结构完全缺失时，至少保留解析器已有的表格文字，不能只剩一个表名。
@@ -606,10 +594,7 @@ def _render_table(record: DocumentRecord, *, view, physical_cells: dict[str, Tab
         for span in segment["metadata"].get("source_spans", [])
     ]
     if table_source_spans:
-        meta["source_spans"] = list({
-            (span["element_id"], span["start"], span["end"]): span
-            for span in table_source_spans
-        }.values())
+        meta["source_spans"] = _dedupe_spans(table_source_spans)
     rendered = "\n".join(lines)
     has_cleaned_cell_changes = any(
         cell.normalized_text and cell.normalized_text != cell.text
@@ -781,17 +766,12 @@ def build_structured_documents(record: DocumentRecord,
             emitted_figures.update(associated_figures)
         pages = _unique(b.page_number for b in related_blocks)
         source_text = paragraph.text if paragraph else block.text
-        source_start = len(source_text) - len(source_text.lstrip())
-        source_end = len(source_text.rstrip())
+        source_unit_id = paragraph.paragraph_id if paragraph else block.block_id
         meta = _base_metadata(record, pages=pages, section_id=section_id,
                               headings=headings, levels=levels, element_type="text",
                               block_ids=[b.block_id for b in related_blocks],
-                              source_unit_ids=[paragraph.paragraph_id] if paragraph else [block.block_id],
-                              source_spans=[{
-                                  "element_id": paragraph.paragraph_id if paragraph else block.block_id,
-                                  "start": source_start,
-                                  "end": source_end,
-                              }],
+                              source_unit_ids=[source_unit_id],
+                              source_spans=[_trimmed_span(source_unit_id, source_text)],
                               figure_ids=associated_figures,
                               image_paths=asset_refs if assets else source_image_paths,
                               asset_ref=asset_refs,
@@ -803,12 +783,8 @@ def build_structured_documents(record: DocumentRecord,
         meta["asset_persist_failures"] = _asset_failures(assets, associated_figures)
         heading = heading_blocks_by_section.get(section_id)
         if heading and headings and headings[-1] and heading.text.strip() == headings[-1]:
-            meta["_heading_source"] = {
-                "element_id": heading.block_id,
-                "page_no": heading.page_number,
-                "start": len(heading.text) - len(heading.text.lstrip()),
-                "end": len(heading.text.rstrip()),
-            }
+            meta["_heading_source"] = _trimmed_span(
+                heading.block_id, heading.text, page_no=heading.page_number)
         out.append(_document(text.strip(), **meta))
     out.extend(vector_page_documents)
     if record.applicable_models:

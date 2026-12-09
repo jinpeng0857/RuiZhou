@@ -105,11 +105,25 @@ def _bbox_inside_page(bbox: list[float], width: float, height: float) -> bool:
             and bbox[2] <= width and bbox[3] <= height)
 
 
-def _bbox_warning(engine: str, page: int, element: str,
-                  raw_bbox: Any, normalized_bbox: list[float] | None) -> str | None:
-    if raw_bbox is None or normalized_bbox is not None:
-        return None
-    return f'{engine} {element} on page {page}: invalid bbox'
+def _record_bbox_warning(record: DocumentRecord, engine: str, page: int, element: str,
+                         raw_bbox: Any, normalized_bbox: list[float] | None) -> None:
+    if raw_bbox is not None and normalized_bbox is None:
+        record.warnings.append(f'{engine} {element} on page {page}: invalid bbox')
+
+
+def _finalize_record(record: DocumentRecord, engine_label: str,
+                     symbol_maps: dict[int, dict[str, str]],
+                     reading_kinds: set[str]) -> DocumentRecord:
+    for page_index, pdf_page in enumerate(record.pages, start=1):
+        if not pdf_page.block_ids:
+            record.warnings.append(
+                f'{engine_label} page {page_index}: no layout blocks (verify blank page or parsing loss)')
+    _link_explicit_figure_references(record)
+    for page, replacements in symbol_maps.items():
+        record.warnings.append(f'Page {page}: verified font-specific glyph mapping {replacements!r}')
+    record.reading_text = '\n\n'.join(
+        b.text for b in record.layout_blocks if b.kind in reading_kinds and b.text)
+    return record
 
 
 def _link_explicit_figure_references(record: DocumentRecord) -> None:
@@ -370,9 +384,7 @@ def _build_odl_table(
     page_record = record.pages[page - 1]
     raw_bbox = node.get('bounding box')
     table_bbox = _odl_bbox(raw_bbox, page_record.width, page_record.height)
-    warning = _bbox_warning('OpenDataLoader', page, 'table', raw_bbox, table_bbox)
-    if warning:
-        record.warnings.append(warning)
+    _record_bbox_warning(record, 'OpenDataLoader', page, 'table', raw_bbox, table_bbox)
     table = TableRecord(
         table_id=table_id,
         page_numbers=[page],
@@ -392,9 +404,7 @@ def _build_odl_table(
             value = resolve_symbols(_all_text(cell), page, symbol_maps)
             raw_cell_bbox = cell.get('bounding box')
             cell_bbox = _odl_bbox(raw_cell_bbox, page_record.width, page_record.height)
-            warning = _bbox_warning('OpenDataLoader', page, 'table cell', raw_cell_bbox, cell_bbox)
-            if warning:
-                record.warnings.append(warning)
+            _record_bbox_warning(record, 'OpenDataLoader', page, 'table cell', raw_cell_bbox, cell_bbox)
             table.cells.append(TableCellRecord(
                 cell_id=f'{table_id}_cell_{len(table.cells)+1:04d}',
                 table_id=table_id,
@@ -497,9 +507,7 @@ def _normalize_opendataloader(
             page_record = record.pages[page-1]
             raw_bbox = node.get('bounding box')
             figure_bbox = _odl_bbox(raw_bbox, page_record.width, page_record.height)
-            warning = _bbox_warning('OpenDataLoader', page, 'figure', raw_bbox, figure_bbox)
-            if warning:
-                record.warnings.append(warning)
+            _record_bbox_warning(record, 'OpenDataLoader', page, 'figure', raw_bbox, figure_bbox)
             figure = FigureRecord(figure_id=f'{doc_id}_fig_{len(record.figures)+1:04d}',
                 page_number=page, image_path=str(node.get('source') or ''),
                 bbox=figure_bbox,source_ref=source_ref,
@@ -526,10 +534,7 @@ def _normalize_opendataloader(
         block_bbox = _odl_bbox(
             raw_block_bbox, record.pages[page-1].width, record.pages[page-1].height)
         if block_kind not in {'table', 'picture'}:
-            warning = _bbox_warning(
-                'OpenDataLoader', page, 'layout element', raw_block_bbox, block_bbox)
-            if warning:
-                record.warnings.append(warning)
+            _record_bbox_warning(record, 'OpenDataLoader', page, 'layout element', raw_block_bbox, block_bbox)
         block = LayoutBlockRecord(block_id=block_id,page_number=page,reading_order=order,
             page_order=page_order[page],kind=block_kind,
             label=(inherited_furniture if block_kind == inherited_furniture else kind),
@@ -574,17 +579,7 @@ def _normalize_opendataloader(
             record.warnings.append(
                 f'Caption target {target!r} on page {page} not found')
     record.sections = sections
-    for page_index, pdf_page in enumerate(record.pages, start=1):
-        if not pdf_page.block_ids:
-            record.warnings.append(
-                f'ODL page {page_index}: no layout blocks (verify blank page or parsing loss)')
-    _link_explicit_figure_references(record)
-    for page, replacements in symbol_maps.items():
-        record.warnings.append(
-            f'Page {page}: verified font-specific glyph mapping {replacements!r}')
-    record.reading_text = '\n\n'.join(b.text for b in record.layout_blocks
-                                  if b.kind in {'heading','paragraph','caption','list_item'} and b.text)
-    return record
+    return _finalize_record(record, 'ODL', symbol_maps, {'heading', 'paragraph', 'caption', 'list_item'})
 
 
 def _mineru_blocks(payload: dict) -> list[tuple[int,dict]]:
@@ -717,17 +712,6 @@ def _append_mineru_table(record: DocumentRecord, layout_block: LayoutBlockRecord
     layout_block.table_id = table_id
 
 
-def _append_mineru_heading(record: DocumentRecord, layout_block: LayoutBlockRecord,
-                           doc_id: str, level: int = 1) -> str:
-    section_id = f'{doc_id}_section_{len(record.sections)+1:04d}'
-    record.sections.append(SectionRecord(
-        section_id=section_id, title=layout_block.text, level=level,
-        page_number=layout_block.page_number, heading_block_id=layout_block.block_id))
-    layout_block.heading_level = level
-    layout_block.section_id = section_id
-    return section_id
-
-
 def _append_mineru_figure(record: DocumentRecord, layout_block: LayoutBlockRecord,
                           block: dict[str, Any], page: int, order: int,
                           doc_id: str) -> None:
@@ -738,8 +722,7 @@ def _append_mineru_figure(record: DocumentRecord, layout_block: LayoutBlockRecor
                          if isinstance(item, dict) and isinstance(item.get('image_path'), str)),
                         str(block.get('image_path') or '')),
         source_ref=layout_block.source_ref,
-        bbox=_mineru_bbox(block.get('bbox'), page_record.width,
-                                         page_record.height), reading_order=order)
+        bbox=_mineru_bbox(block.get('bbox'), page_record.width, page_record.height), reading_order=order)
     record.figures.append(figure)
     layout_block.figure_id = figure.figure_id
 
@@ -752,9 +735,7 @@ def _append_mineru_block(record: DocumentRecord, page: int, block: dict[str, Any
     text = resolve_symbols(_all_text(block.get('content', [])).strip(), page, symbol_maps)
     raw_bbox = block.get('bbox')
     bbox = _mineru_bbox(raw_bbox, page_record.width, page_record.height)
-    warning = _bbox_warning('MinerU', page, 'layout element', raw_bbox, bbox)
-    if warning:
-        record.warnings.append(warning)
+    _record_bbox_warning(record, 'MinerU', page, 'layout element', raw_bbox, bbox)
     kind = ('heading' if kind_label in {'title', 'chapter', 'heading', 'section_title'}
             else 'table' if 'table' in kind_label
             else 'picture' if kind_label in {'image', 'figure', 'chart'} else 'paragraph')
@@ -762,18 +743,19 @@ def _append_mineru_block(record: DocumentRecord, page: int, block: dict[str, Any
     layout_block = LayoutBlockRecord(
         block_id=block_id, page_number=page, reading_order=order,
         page_order=page_order, kind=kind, label=kind_label, text=text,
-        bbox=bbox,
-        section_id=active_section,
+        bbox=bbox, section_id=active_section,
         source_ref=f'mineru://page/{page}/block/{block.get("index", order)}')
     if kind == 'heading':
-        raw_level = block.get('heading_level', block.get('level', 1))
         try:
-            level = int(raw_level)
+            level = max(1, int(block.get('heading_level', block.get('level', 1))))
         except (TypeError, ValueError):
             level = 1
-        if level < 1:
-            level = 1
-        active_section = _append_mineru_heading(record, layout_block, doc_id, level)
+        active_section = f'{doc_id}_section_{len(record.sections)+1:04d}'
+        record.sections.append(SectionRecord(
+            section_id=active_section, title=layout_block.text, level=level,
+            page_number=layout_block.page_number, heading_block_id=layout_block.block_id))
+        layout_block.heading_level = level
+        layout_block.section_id = active_section
     elif kind == 'table':
         _append_mineru_table(record, layout_block, block, page, order, doc_id, symbol_maps)
     elif kind == 'picture':
@@ -821,43 +803,25 @@ def _normalize_mineru(
         per_page[page] = per_page.get(page, 0) + 1
         active_section = _append_mineru_block(
             record, page, block, order, per_page[page], active_section, symbol_maps, doc_id)
-    for page_index, pdf_page in enumerate(record.pages, start=1):
-        if not pdf_page.block_ids:
-            record.warnings.append(
-                f'MinerU page {page_index}: no layout blocks (verify blank page or parsing loss)')
-    _link_explicit_figure_references(record)
-    for page, replacements in symbol_maps.items():
-        record.warnings.append(
-            f'Page {page}: verified font-specific glyph mapping {replacements!r}')
-    record.reading_text = '\n\n'.join(
-        block.text for block in record.layout_blocks
-        if block.kind in {'heading', 'paragraph'} and block.text)
-    return record
+    return _finalize_record(record, 'MinerU', symbol_maps, {'heading', 'paragraph'})
 
-def safe_extract(zip_file:Path,root:Path, *, max_members: int | None = None,
+def safe_extract(zip_file: Path, root: Path, *, max_members: int | None = None,
                  max_member_uncompressed_bytes: int | None = None,
                  max_total_uncompressed_bytes: int | None = None) -> None:
     """Safely extract a bounded MinerU ZIP after validating every member path."""
-    root=root.resolve()
+    root = root.resolve()
+    member_limit = MAX_ZIP_MEMBERS if max_members is None else max_members
+    file_limit = MAX_ZIP_MEMBER_UNCOMPRESSED_BYTES if max_member_uncompressed_bytes is None else max_member_uncompressed_bytes
+    total_limit = MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES if max_total_uncompressed_bytes is None else max_total_uncompressed_bytes
     with zipfile.ZipFile(zip_file) as z:
         infos = z.infolist()
-        max_members = MAX_ZIP_MEMBERS if max_members is None else max_members
-        max_member_uncompressed_bytes = (
-            MAX_ZIP_MEMBER_UNCOMPRESSED_BYTES
-            if max_member_uncompressed_bytes is None else max_member_uncompressed_bytes)
-        max_total_uncompressed_bytes = (
-            MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES
-            if max_total_uncompressed_bytes is None else max_total_uncompressed_bytes)
-        if len(infos) > max_members:
-            raise ParserError(f'ZIP member-count limit exceeded: {len(infos)} > {max_members}')
-        total_uncompressed_bytes = sum(info.file_size for info in infos)
-        if total_uncompressed_bytes > max_total_uncompressed_bytes:
+        if len(infos) > member_limit:
+            raise ParserError(f'ZIP member-count limit exceeded: {len(infos)} > {member_limit}')
+        if sum(info.file_size for info in infos) > total_limit:
             raise ParserError('ZIP total uncompressed-size limit exceeded')
         for info in infos:
-            if info.file_size > max_member_uncompressed_bytes:
-                raise ParserError(
-                    f'ZIP member uncompressed-size limit exceeded: {info.filename}')
-            target=(root / info.filename).resolve()
-            if not target.is_relative_to(root):
+            if info.file_size > file_limit:
+                raise ParserError(f'ZIP member uncompressed-size limit exceeded: {info.filename}')
+            if not (root / info.filename).resolve().is_relative_to(root):
                 raise ParserError(f'Unsafe ZIP entry: {info.filename}')
         z.extractall(root)

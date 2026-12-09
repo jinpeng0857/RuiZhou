@@ -1,14 +1,6 @@
 """跨页表格及跨行单元格的确定性拼接。
 先判断相邻物理表格是不是同一张，再判断边界行是不是同一个逻辑行。
-生成 logical_tables 和 source_cell_ids，保留物理 table/cell 不变。
-
-原有技术备注（保留供进一步查阅）：
-Two-pass reconstruction of tables and cells split across PDF pages.
-
-Physical OpenDataLoader/MinerU TableRecord/TableCellRecord objects are evidence:
-this module only creates audited boundaries and separate logical tables/cells.
-Ambiguous edges remain separate unless deterministically resolved or manually reviewed.
-"""
+生成 logical_tables 和 source_cell_ids，保留物理 table/cell 不变。"""
 from __future__ import annotations
 
 import re
@@ -109,11 +101,7 @@ def _bbox_points(bbox: list[float] | None, width: float, height: float) -> list[
 
 
 def _column_intervals(table: TableRecord, page_width: float, page_height: float) -> dict[int, tuple[float, float]]:
-    """将单列单元格的水平坐标换算成页面宽度比例，用于不同页面对齐比较。
-    
-    原有技术备注（保留供进一步查阅）：
-    Normalized x-ranges, only from physical single-column cells.
-    """
+    """将单列单元格的水平坐标换算成页面宽度比例，用于不同页面对齐比较。    """
     by_col: dict[int, list[tuple[float, float]]] = defaultdict(list)
     if page_width <= 0:
         return {}
@@ -155,11 +143,7 @@ def _matching_geometry(a: TableRecord, b: TableRecord, page_widths: dict[int, fl
 
 
 def _boundary_adjacent(record: DocumentRecord, a: TableRecord, b: TableRecord) -> bool:
-    """确认两表之间没有其他正文内容打断，降低误把两张独立表拼起来的风险。
-    
-    原有技术备注（保留供进一步查阅）：
-    No intervening body item between physical table fragments.
-    """
+    """确认两表之间没有其他正文内容打断，降低误把两张独立表拼起来的风险。    """
     orders = sorted(record.layout_blocks,
                     key=lambda block: (block.reading_order, block.page_order))
     selected = [block for block in orders if block.table_id in {a.table_id, b.table_id}
@@ -201,15 +185,7 @@ def _caption_state(a: TableRecord, b: TableRecord) -> str:
 
 def _blank_key_continuation(a: TableRecord, b: TableRecord,
                             analysis: _TableBoundaryAnalysis) -> bool:
-    """下一页首行关键列为空而其他列继续时，认定这是续行的强证据。
-    
-    原有技术备注（保留供进一步查阅）：
-    Strong evidence for a logical row continuing in the next table.
-    
-        The new table starts with an empty first-column identifier and substantive
-        data in a non-key column already used in the preceding last row.
-        
-    """
+    """下一页首行关键列为空而其他列继续时，认定这是续行的强证据。    """
     earlier, later = analysis.rows(a), analysis.rows(b)
     if not earlier or not later:
         return False
@@ -423,14 +399,7 @@ def _append_row(group: LogicalTableRecord, cells: list[TableCellRecord]) -> None
 
 def _same_page_continuation(group: LogicalTableRecord,
                             cells: list[TableCellRecord]) -> bool:
-    """在同一页内只按强证据识别分裂的续行（如空关键列），不随意拼接正常行。
-    
-    原有技术备注（保留供进一步查阅）：
-    Only merge a split local row if its identifier is blank *and* a
-        preceding cell ends in a continuation delimiter. This is conservative:
-        blank first-column cells alone can represent legitimate grouped rows.
-        
-    """
+    """在同一页内只按强证据识别分裂的续行（如空关键列），不随意拼接正常行。    """
     last_index = max((c.row_index for c in group.cells), default=-1)
     if last_index < 0:
         return False
@@ -519,11 +488,7 @@ def rebuild_tables(record: DocumentRecord, *, preserve_reviewed: bool = True) ->
     """执行检测与逻辑表格重建主流程。仅输出逻辑视图，不覆盖原始表格单元格。
 
     参数：record 是已有 DocumentRecord；preserve_reviewed 控制是否保留人工决定。
-    返回：同一个 record，更新 table_boundaries 和 logical_tables。
-    
-    原有技术备注（保留供进一步查阅）：
-    Detect table and row boundaries, then build non-destructive logical tables.
-    """
+    返回：同一个 record，更新 table_boundaries 和 logical_tables。    """
     previous = {(b.previous_table_id, b.next_table_id): b for b in record.table_boundaries}
     tables = sorted(record.tables, key=lambda t: (t.reading_order if t.reading_order is not None else 1e9,
                                                   min(t.page_numbers) if t.page_numbers else 1e9))

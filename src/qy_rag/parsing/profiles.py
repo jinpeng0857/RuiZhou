@@ -1,14 +1,5 @@
 """通过 PyMuPDF 读取 PDF 页面的客观特征。
-文字层长度、表格线几何信息、图片覆盖率等用于路由风险判断，不代替解析器正文。
-
-原有技术备注（保留供进一步查阅）：
-Deterministic page probes used by parser routing and quality reports.
-
-PyMuPDF is used only to observe the *source* PDF: text-layer size, image
-coverage, vector drawing count and ruling-line table geometry.  It never
-contributes layout text to the index, so it cannot silently replace a parser.
-No OCR or network call happens here.
-"""
+文字层长度、表格线几何信息、图片覆盖率等用于路由风险判断，不代替解析器正文。"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -22,11 +13,7 @@ MIN_TEXT_LAYER_CHARS = 40
 
 
 def normalized_char_count(text: str) -> int:
-    """统计规范化后可见字符数，为页面文字覆盖率判断提供分母。
-    
-    原有技术备注（保留供进一步查阅）：
-    Count visible characters after NFKC + whitespace removal.
-    """
+    """统计规范化后可见字符数，为页面文字覆盖率判断提供分母。    """
     return len(_WHITESPACE.sub("", unicodedata.normalize("NFKC", text or "")))
 
 
@@ -108,11 +95,7 @@ class PageProfile:
 
 def profile_pdf(pdf_path: str | Path, *, detect_tables: bool = True,
                 page_numbers: set[int] | None = None) -> dict[int, PageProfile]:
-    """遍历 PDF 各页提取客观特征；detect_tables 可关闭较贵的几何表格检测。
-    
-    原有技术备注（保留供进一步查阅）：
-    Build one profile per page.  Table detection is optional and best-effort.
-    """
+    """遍历 PDF 各页提取客观特征；detect_tables 可关闭较贵的几何表格检测。    """
     import pymupdf
 
     profiles: dict[int, PageProfile] = {}

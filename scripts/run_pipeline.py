@@ -1,15 +1,5 @@
 """总调度脚本：通过 --stage 选择解析、清洗、切块、索引或全部阶段。
-各阶段仍分别调用已有入口，不暗中联网。
-
-原有技术备注（保留供进一步查阅）：
-Single entrypoint for selected local pipeline stages (no hidden model calls).
-
---stage clean: repeat headers/footers, mojibake, whitespace, parser reading order.
---stage parse: OpenDataLoader local triage -> optional full-PDF MinerU.
---stage chunks: LangChain Documents + source headings + recursive tail split.
---stage index: local BGE-M3 + Qdrant; requires both installed/started.
---stage all: parse -> clean -> chunks -> index.
-"""
+各阶段仍分别调用已有入口，不暗中联网。"""
 from __future__ import annotations
 import argparse
 from pathlib import Path

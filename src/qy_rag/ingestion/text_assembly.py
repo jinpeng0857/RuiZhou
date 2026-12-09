@@ -1,14 +1,5 @@
 """按物理阅读顺序生成可读的段落、整篇文本和单页文本。
-尽可能处理软换行；不能据此修改解析引擎识别的原始单元格。
-
-原有技术备注（保留供进一步查阅）：
-Conservative line/paragraph reflow for technical PDF manuals.
-
-This layer never modifies raw PDF text or original layout blocks. It merges
-soft wraps and adjacent text blocks only when reading-order and geometry agree.
-Cross-page joins are deliberately conservative to avoid hallucinating a single
-sentence from two unrelated paragraphs.
-"""
+尽可能处理软换行；不能据此修改解析引擎识别的原始单元格。"""
 from __future__ import annotations
 
 import re
@@ -39,11 +30,7 @@ def _is_continuation(previous: str, following: str) -> bool:
 
 
 def reflow_within_block(value: str) -> str:
-    """只在单个文本块内部恢复明显软换行，保留真正的段落与列表边界。
-    
-    原有技术备注（保留供进一步查阅）：
-    Join apparent soft wraps inside a parser text block, keep paragraphs/lists.
-    """
+    """只在单个文本块内部恢复明显软换行，保留真正的段落与列表边界。    """
     source = clean_text(value)
     if "\n" not in source:
         return source
@@ -88,11 +75,7 @@ def _table_reading_text(table, group, table_by_id: dict, seen_tables: set[str]) 
 
 
 def assemble_reading_text(record: DocumentRecord) -> str:
-    """输出易阅读的整篇正文，表格单元格依旧是独立可追踪对象。
-    
-    原有技术备注（保留供进一步查阅）：
-    Readable, ordered export. Table cells remain atomic and addressable.
-    """
+    """输出易阅读的整篇正文，表格单元格依旧是独立可追踪对象。    """
     paragraph_by_first = {p.source_block_ids[0]: p for p in record.paragraphs}
     used_paragraph_blocks = {bid for p in record.paragraphs for bid in p.source_block_ids}
     table_by_id = {t.table_id: t for t in record.tables}

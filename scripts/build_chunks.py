@@ -1,9 +1,5 @@
 """从清洗布局生成结构化检索块：标题层级、完整逻辑行分组和图文引用。
-不重复解析 PDF；使用 LangChain Document 表示检索文档，按来源区间切分正文，表格子块按完整数据行分组。
-
-原有技术备注（保留供进一步查阅）：
-Create LangChain parent/child documents from selected OpenDataLoader/MinerU JSON (no PDF rerun).
-"""
+不重复解析 PDF；使用 LangChain Document 表示检索文档，按来源区间切分正文，表格子块按完整数据行分组。"""
 from __future__ import annotations
 import argparse
 from pathlib import Path

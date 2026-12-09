@@ -1,9 +1,5 @@
 """从 PDF 导出逐页图像与基础文字。
-主要用于快速检查图片、标注及解析前的页面资产准备。
-
-原有技术备注（保留供进一步查阅）：
-Automatically export text and page PNGs for PDFs in data/source_documents/.
-"""
+主要用于快速检查图片、标注及解析前的页面资产准备。"""
 import argparse
 from pathlib import Path
 import sys

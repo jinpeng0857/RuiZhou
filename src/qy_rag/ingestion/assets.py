@@ -88,16 +88,21 @@ def _source_path(value: str, data_dir: Path, source_base: Path | None) -> Path:
     return next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
 
 
-def _atomic_copy(source: Path, destination: Path, content_hash: str) -> None:
+def _atomic_write(destination: Path, writer, tmp_name: str | None = None) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.is_file() and hashlib.sha256(destination.read_bytes()).hexdigest() == content_hash:
-        return
-    temporary = destination.with_name(f".{destination.name}.{content_hash[:12]}.tmp")
+    temporary = destination.with_name(tmp_name or f".{destination.name}.tmp")
     try:
-        shutil.copyfile(source, temporary)
+        writer(temporary)
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _atomic_copy(source: Path, destination: Path, content_hash: str) -> None:
+    if destination.is_file() and _file_sha256(destination) == content_hash:
+        return
+    _atomic_write(destination, lambda tmp: shutil.copyfile(source, tmp),
+                  f".{destination.name}.{content_hash[:12]}.tmp")
 
 
 def _enhancement_fingerprint(
@@ -167,12 +172,7 @@ def _enhance_image(source: Path, destination: Path,
     else:
         original = pdf_image
     enhanced = _enhance_pixels(original, settings)
-    temporary = destination.with_name(f".{destination.name}.tmp")
-    try:
-        enhanced.save(temporary, format="PNG", optimize=True)
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _atomic_write(destination, lambda tmp: enhanced.save(tmp, format="PNG", optimize=True))
     return used_pdf_region
 
 
@@ -357,14 +357,17 @@ def _overlay_primary_index(images: list[CellImageRecord]) -> int | None:
     return primary_index
 
 
-def _overlay_group_bbox(images: list[CellImageRecord]) -> list[float]:
-    boxes = [image.bbox for image in images if image.bbox]
-    return [min(box[0] for box in boxes), min(box[1] for box in boxes),
-            max(box[2] for box in boxes), max(box[3] for box in boxes)]
-
-
-def _bbox_area(bbox: list[float]) -> float:
+def _bbox_area(bbox: list[float] | tuple[float, ...]) -> float:
     return max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1])
+
+
+def _union_boxes(boxes: list[list[float]]) -> list[float]:
+    return [min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes)]
+
+
+def _overlay_group_bbox(images: list[CellImageRecord]) -> list[float]:
+    return _union_boxes([image.bbox for image in images if image.bbox])
 
 
 def _parser_asset_sources(record: DocumentRecord,
@@ -388,7 +391,7 @@ def _merge_adjacent_figure_sources(
     for first, second in _adjacent_figure_pairs(record.figures):
         first_source = source_by_id[first.figure_id]
         second_source = source_by_id[second.figure_id]
-        bbox = _union_bbox(first.bbox, second.bbox)
+        bbox = _union_boxes([first.bbox, second.bbox])
         image = _render_pdf_region(source_pdf, first.page_number, bbox)
         if image is None:
             continue
@@ -396,11 +399,10 @@ def _merge_adjacent_figure_sources(
         signature = hashlib.sha256(
             f"{pdf_sha256}:{first.page_number}:{bbox}".encode("utf-8")
         ).hexdigest()[:12]
-        relative_dir = Path("assets") / record.doc_id / "derived"
-        destination = data_root / relative_dir / (
+        destination = data_root / "assets" / record.doc_id / "derived" / (
             f"{record.doc_id}_p{first.page_number:04d}_composite_{signature}.png"
         )
-        _save_region_image(image, destination)
+        _atomic_write(destination, lambda tmp: image.save(tmp, format="PNG"))
         titles = [source.get("figure_title") for source in (first_source, second_source)
                   if source.get("figure_title")]
         related_elements = [element_id for element_id in dict.fromkeys(
@@ -465,33 +467,12 @@ def _figure_boxes_share_edge(first: list[float], second: list[float]) -> bool:
     return horizontal_join or vertical_join
 
 
-def _union_bbox(first: list[float], second: list[float]) -> list[float]:
-    return [min(first[0], second[0]), min(first[1], second[1]),
-            max(first[2], second[2]), max(first[3], second[3])]
-
-
-def _save_region_image(image: Image.Image, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(f".{destination.name}.tmp")
-    try:
-        image.save(temporary, format="PNG")
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-
 def _bbox_iou(first: list[float] | tuple[float, ...],
               second: list[float] | tuple[float, ...]) -> float:
-    left = max(first[0], second[0])
-    top = max(first[1], second[1])
-    right = min(first[2], second[2])
-    bottom = min(first[3], second[3])
-    intersection = max(0.0, right - left) * max(0.0, bottom - top)
-    first_area = max(0.0, first[2] - first[0]) * max(0.0, first[3] - first[1])
-    second_area = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
-    union = first_area + second_area - intersection
-    return intersection / union if union else 0.0
+    inter = _bbox_area((max(first[0], second[0]), max(first[1], second[1]),
+                        min(first[2], second[2]), min(first[3], second[3])))
+    union = _bbox_area(first) + _bbox_area(second) - inter
+    return inter / union if union else 0.0
 
 
 def _extract_native_images(record: DocumentRecord, sources: list[dict[str, Any]],
@@ -499,7 +480,6 @@ def _extract_native_images(record: DocumentRecord, sources: list[dict[str, Any]]
     pdf_path = _source_path(record.source_path, data_root, source_base)
     if not pdf_path.is_file() or pdf_path.suffix.lower() != ".pdf":
         return []
-    import pymupdf
 
     failures = []
     used_image_entries: dict[int, set[int]] = {}
@@ -596,15 +576,10 @@ def _persist_native_image(document, record: DocumentRecord, metadata: dict[str, 
 
 
 def _atomic_write_bytes(destination: Path, content: bytes, content_hash: str) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_file() and _file_sha256(destination) == content_hash:
         return
-    temporary = destination.with_name(f".{destination.name}.{content_hash[:12]}.tmp")
-    try:
-        temporary.write_bytes(content)
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _atomic_write(destination, lambda tmp: tmp.write_bytes(content),
+                  f".{destination.name}.{content_hash[:12]}.tmp")
 
 
 def _render_page_image(page, destination: Path) -> None:
@@ -612,13 +587,8 @@ def _render_page_image(page, destination: Path) -> None:
                      round(page.rect.height * _VECTOR_RENDER_DPI / 72))
     if _is_valid_page_render(destination, expected_size):
         return
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(f".{destination.stem}.tmp.png")
-    try:
-        page.get_pixmap(dpi=_VECTOR_RENDER_DPI, alpha=False).save(temporary)
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _atomic_write(destination, lambda tmp: page.get_pixmap(dpi=_VECTOR_RENDER_DPI, alpha=False).save(tmp),
+                  f".{destination.stem}.tmp.png")
 
 
 def _is_valid_page_render(path: Path, expected_size: tuple[int, int]) -> bool:
@@ -770,7 +740,7 @@ def _persist_composite_asset_source(
         f"{pdf_region[1]}:{pdf_region[2]}:{_file_sha256(pdf_region[0])}".encode("utf-8")
     ).hexdigest()[:12]
     destination = destination_dir / f"{safe_id}_composite_{signature}.png"
-    _save_region_image(image, destination)
+    _atomic_write(destination, lambda tmp: image.save(tmp, format="PNG"))
     content_hash = _file_sha256(destination)
     asset_ref = destination.resolve().relative_to(data_root.resolve()).as_posix()
     stem = destination.stem
@@ -894,18 +864,13 @@ def _write_asset_manifest(record: DocumentRecord, data_root: Path,
                           manifest_records: list[dict[str, Any]],
                           bundle: AssetBundle) -> bool:
     manifest_path = data_root / "assets" / record.doc_id / "assets.jsonl"
-    temporary = manifest_path.with_name(f".{manifest_path.name}.tmp")
     try:
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
         content = "".join(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n"
                           for item in sorted(manifest_records, key=lambda item: item["element_id"]))
-        temporary.write_text(content, encoding="utf-8")
-        os.replace(temporary, manifest_path)
+        _atomic_write(manifest_path, lambda tmp: tmp.write_text(content, encoding="utf-8"))
         return True
     except (OSError, UnicodeError) as exc:
         bundle.failures.extend(
             dict(item, error_type=type(exc).__name__, failure_reason=type(exc).__name__)
             for item in manifest_records)
         return False
-    finally:
-        temporary.unlink(missing_ok=True)

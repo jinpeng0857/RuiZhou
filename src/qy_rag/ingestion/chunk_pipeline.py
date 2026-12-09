@@ -280,32 +280,37 @@ class DocumentBundle:
     children: list
 
 
+def _merge_provenance_fields(merged: dict, metadata_list: list[dict]) -> None:
+    """合并 image_bindings、source_spans、bboxes 与 asset_persist_failures 去重字段。"""
+    from qy_rag.ingestion.image_binding import merge_image_bindings
+    merged["image_bindings"] = merge_image_bindings(metadata_list)
+    merged["source_spans"] = list({
+        (span.get("element_id"), span.get("start"), span.get("end")): span
+        for meta in metadata_list for span in meta.get("source_spans", [])
+        if isinstance(span, dict)
+    }.values())
+    merged["bboxes"] = list({
+        json.dumps(item, sort_keys=True): item
+        for meta in metadata_list for item in meta.get("bboxes", [])
+    }.values())
+    merged["asset_persist_failures"] = list({
+        item["element_id"]: item
+        for meta in metadata_list for item in meta.get("asset_persist_failures", [])
+    }.values())
+
+
 def _table_segment_metadata(base: dict, segments: list[dict]) -> dict:
     """将表头与当前完整数据行的来源元数据汇总到一个表格分块。"""
     metadata = {key: value for key, value in base.items() if not key.startswith("_table_")}
     segment_metadata = [segment["metadata"] for segment in segments]
-    from qy_rag.ingestion.image_binding import merge_image_bindings
-    metadata["image_bindings"] = merge_image_bindings(segment_metadata)
-    for field in ("cell_ids", "page_numbers", "figure_ids", "image_paths",
-                  "asset_ref", "source_refs", "row_image_refs", "cell_provenance",
-                  "source_unit_ids"):
+    _merge_provenance_fields(metadata, segment_metadata)
+    unique_fields = {
+        "cell_ids", "page_numbers", "figure_ids", "image_paths",
+        "asset_ref", "source_refs", "source_unit_ids",
+    }
+    for field in (*unique_fields, "row_image_refs", "cell_provenance"):
         values = [item for segment in segment_metadata for item in segment.get(field, [])]
-        metadata[field] = _unique(values) if field in {
-            "cell_ids", "page_numbers", "figure_ids", "image_paths", "asset_ref",
-            "source_refs", "source_unit_ids"
-        } else values
-    metadata["source_spans"] = list({
-        (span.get("element_id"), span.get("start"), span.get("end")): span
-        for segment in segment_metadata
-        for span in segment.get("source_spans", [])
-        if isinstance(span, dict)
-    }.values())
-    bbox_items = [item for segment in segment_metadata for item in segment.get("bboxes", [])]
-    metadata["bboxes"] = list({json.dumps(item, sort_keys=True): item for item in bbox_items}.values())
-    metadata["asset_persist_failures"] = list({
-        item["element_id"]: item for segment in segment_metadata
-        for item in segment.get("asset_persist_failures", [])
-    }.values())
+        metadata[field] = _unique(values) if field in unique_fields else values
     metadata["has_embedded_images"] = bool(metadata["row_image_refs"])
     metadata["raw_table_html"] = None
     return metadata
@@ -523,24 +528,12 @@ def _combine_source_metadata(sources: list) -> dict:
         key: value for key, value in sources[0].metadata.items()
         if not key.startswith("_table_") and key != "_heading_source"
     }
-    from qy_rag.ingestion.image_binding import merge_image_bindings
-    merged["image_bindings"] = merge_image_bindings([source.metadata for source in sources])
+    metadata_list = [source.metadata for source in sources]
+    _merge_provenance_fields(merged, metadata_list)
     for field in _SOURCE_LIST_FIELDS:
-        values = [item for source in sources for item in source.metadata.get(field, [])]
         if field == "bboxes":
-            merged[field] = list({json.dumps(item, sort_keys=True): item for item in values}.values())
-        else:
-            merged[field] = _unique(values)
-    merged["source_spans"] = list({
-        (span.get("element_id"), span.get("start"), span.get("end")): span
-        for source in sources
-        for span in source.metadata.get("source_spans", [])
-        if isinstance(span, dict)
-    }.values())
-    merged["asset_persist_failures"] = list({
-        item["element_id"]: item for source in sources
-        for item in source.metadata.get("asset_persist_failures", [])
-    }.values())
+            continue
+        merged[field] = _unique(item for meta in metadata_list for item in meta.get(field, []))
     return merged
 
 

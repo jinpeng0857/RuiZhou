@@ -1,10 +1,6 @@
 """FastAPI 服务入口。
 接收查询参数，构建 LangGraph 检索流程，并将结果作为 JSON 返回。
-启动接口依赖向量库及相应的模型配置。
-
-原有技术备注（保留供进一步查阅）：
-Lightweight API. Heavy embedding/retriever models are lazy-loaded per process.
-"""
+启动接口依赖向量库及相应的模型配置。"""
 from __future__ import annotations
 from contextlib import asynccontextmanager
 import logging
@@ -69,7 +65,8 @@ def _preload_retrieval_models() -> None:
         _retrieval_vectorstore(embedding_path, model_config_version, collection, url, device, api_key)
         reranker_path = os.getenv("RERANKER_MODEL_PATH", "models/bge-reranker-v2-m3").strip()
         if reranker_path:
-            _retrieval_reranker(reranker_path, device)
+            reranker = _retrieval_reranker(reranker_path, device)
+            reranker.warmup()
         logger.info("retrieval_models_preloaded device=%s", device)
     except Exception as exc:
         logger.warning("retrieval_models_preload_failed error_type=%s", type(exc).__name__)
@@ -110,7 +107,7 @@ async def lifespan(application: FastAPI):
         application.state.answer_model_id = None
 
 
-app = FastAPI(title="qy_rag", version="0.17.41", lifespan=lifespan)
+app = FastAPI(title="qy_rag", version="0.17.45", lifespan=lifespan)
 
 
 @app.get("/", response_class=FileResponse, include_in_schema=False)

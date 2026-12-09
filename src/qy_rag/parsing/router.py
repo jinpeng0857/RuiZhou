@@ -1,22 +1,6 @@
 """OpenDataLoader + MinerU 页面路由核心。
 整份 PDF 先由 OpenDataLoader 提取；发现复杂表格或内容缺失时对整份 PDF 运行 MinerU，按页选取结果。
-每页只有一个解析器负责，合并后重建可追溯的逻辑表格。
-
-原有技术备注（保留供进一步查阅）：
-Page-level parser routing: OpenDataLoader first, MinerU only for weak pages.
-
-Why page level: on this corpus most pages are plain manual text that ODL
-structures well, while a minority carry tables that ODL flattens.  Sending the
-whole PDF to MinerU discards good ODL output and doubles cost; mixing pages
-keeps the best local result per page and records provenance.
-
-Guarantees:
-* One engine owns one page; no element is synthesised by combining parsers.
-* Every escalated page records the rule that triggered it.
-* Cross-page joining uses verified headers or aligned geometry with a blank
-  continuation identifier, and records an audited logical view.
-* MinerU failure degrades to ODL with an explicit warning, not a silent pass.
-"""
+每页只有一个解析器负责，合并后重建可追溯的逻辑表格。"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -32,26 +16,23 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from qy_rag.parsing.normalize import (
-    ParserError, _materialize_figure_crops, _run,
+    ParserError, _materialize_figure_crops,
     normalize_mineru, normalize_opendataloader,
 )
 from qy_rag.parsing.engines import EngineRun, MineruEngine, OpenDataLoaderEngine
 from qy_rag.parsing.profiles import PageProfile, normalized_char_count, profile_pdf
-from qy_rag.storage.stage_cache import file_sha256
 from qy_rag.schemas.document import (
-    DocumentRecord, FigureRecord, SectionRecord,
-    TableCellRecord, TableRecord,
+    DocumentRecord, SectionRecord, TableCellRecord, TableRecord,
 )
 from qy_rag.storage.json_store import save_record
 from qy_rag.storage.stage_cache import (
-    PARSE_STAGE_CACHE_VERSION, cached_outputs, save_stage_receipt, stage_fingerprint,
+    PARSE_STAGE_CACHE_VERSION, cached_outputs, file_sha256,
+    save_stage_receipt, stage_fingerprint,
 )
 from qy_rag.parsing.table_assembly import rebuild_tables
 from qy_rag.parsing.vlm_cad_extractor import (
-    VlmConfig,
-    apply_vlm_cad_extraction_to_record,
-    extract_cad_page_with_vlm,
-    try_load_vlm_config,
+    VlmConfig, apply_vlm_cad_extraction_to_record,
+    extract_cad_page_with_vlm, try_load_vlm_config,
 )
 
 TEXT_KINDS = {"heading", "title", "paragraph", "caption", "list_item", "code", "formula"}
@@ -96,8 +77,7 @@ def _parser_versions() -> dict[str, str]:
 
 @dataclass
 class PageDecision:
-    """单页解析器选择记录：engine 是最终使用的引擎，reasons 和 signals 说明选择依据。
-    """
+    """单页解析器选择记录：engine 是最终使用的引擎，reasons 和 signals 说明选择依据。"""
     page_number: int
     engine: str
     reasons: list[str] = field(default_factory=list)
@@ -105,18 +85,17 @@ class PageDecision:
     needs_review: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        """把单页选择结果转换为可写入 manifest 的字典。
-        """
-        return {"page_number": self.page_number, "engine": self.engine,
-                "reasons": list(self.reasons), "signals": dict(self.signals),
-                "needs_review": self.needs_review,
-                "status": "REVIEW_REQUIRED" if self.needs_review else "PROCESSED"}
+        return {
+            "page_number": self.page_number, "engine": self.engine,
+            "reasons": list(self.reasons), "signals": dict(self.signals),
+            "needs_review": self.needs_review,
+            "status": "REVIEW_REQUIRED" if self.needs_review else "PROCESSED",
+        }
 
 
 @dataclass
 class ParseResult:
-    """整份 PDF 解析的返回值：保存路径、逐页决定、MinerU 异常等。
-    """
+    """整份 PDF 解析的返回值：保存路径、逐页决定、MinerU 异常等。"""
     doc_id: str
     parser: str
     layout_path: Path
@@ -141,67 +120,27 @@ class _RouteOutput:
     trigger_reasons: dict[int, list[str]] = field(default_factory=dict)
 
 
-def _backup_parse_artifacts(
-        active: Path, layout_backup: Path,
-        manifest: Path, manifest_backup: Path) -> list[tuple[Path, Path, bool, bool]]:
-    """同时准备布局与 manifest 的回滚副本。"""
-    entries = []
-    for target, backup in ((active, layout_backup), (manifest, manifest_backup)):
-        existed = target.is_file()
-        if existed:
-            shutil.copy2(target, backup)
-        entries.append((target, backup, existed, False))
-    return entries
-
-
-def _rollback_parse_artifacts(
-        artifacts: list[tuple[Path, Path, bool, bool]]) -> list[str]:
-    """逐项恢复已替换文件；失败时保留错误供调用方保留备份。"""
-    errors = []
-    for target, backup, had_previous, was_replaced in artifacts:
-        if not was_replaced:
-            continue
-        try:
-            if had_previous:
-                os.replace(backup, target)
-            elif target.is_file():
-                target.unlink()
-        except OSError as exc:
-            errors.append(f"Rollback failed ({type(exc).__name__})")
-    return errors
-
-
-def _remove_parse_backups(backups: tuple[Path, ...]) -> None:
-    """清理已不需要的回滚副本。"""
-    for backup in backups:
-        try:
-            backup.unlink()
-        except FileNotFoundError:
-            pass
-
-
 def _min_occupancy(tables: list[TableRecord]) -> float | None:
-    """计算本页最稀疏表格的网格占用率；不能单靠它断定文字完整。
-    """
+    """计算本页最稀疏表格的网格占用率；不能单靠它断定文字完整。"""
     values: list[float] = []
     for table in tables:
         if table.num_rows <= 0 or table.num_cols <= 0:
             continue
-        occupied: set[tuple[int, int]] = set()
-        for cell in table.cells:
-            for row in range(cell.row_index, cell.row_index + max(1, cell.row_span)):
-                for col in range(cell.column_index, cell.column_index + max(1, cell.col_span)):
-                    occupied.add((row, col))
+        occupied = {
+            (r, c)
+            for cell in table.cells
+            for r in range(cell.row_index, cell.row_index + max(1, cell.row_span))
+            for c in range(cell.column_index, cell.column_index + max(1, cell.col_span))
+        }
         values.append(len(occupied) / (table.num_rows * table.num_cols))
     return min(values) if values else None
 
 
 def _page_content(record: DocumentRecord, page_number: int) -> bool:
-    """检查指定页是否有解析器识别的正文、表格或图片证据。
-    """
-    return any(block.page_number == page_number and (block.text or block.kind in {"table", "picture"})
-               for block in record.layout_blocks) or \
-        any(page_number in table.page_numbers for table in record.tables)
+    """检查指定页是否有解析器识别的正文、表格或图片证据。"""
+    return (any(b.page_number == page_number and (b.text or b.kind in {"table", "picture"})
+                for b in record.layout_blocks)
+            or any(page_number in t.page_numbers for t in record.tables))
 
 
 def _alignment_text(text: str) -> str:
@@ -225,29 +164,32 @@ def _numbered_item_value(match: re.Match[str]) -> int:
     return total + digit
 
 
+def _table_cell_texts(table: TableRecord) -> list[str]:
+    return [cell.normalized_text or cell.text for cell in sorted(
+        table.cells, key=lambda cell: (cell.row_index, cell.column_index))]
+
+
 def _page_parsed_text(record: DocumentRecord, page_number: int, *,
                       page_blocks: list | None = None,
                       page_tables: list | None = None) -> str:
     if page_tables is None:
-        page_tables = [table for table in record.tables if page_number in table.page_numbers]
-    tables = {table.table_id: table for table in page_tables}
+        page_tables = [t for t in record.tables if page_number in t.page_numbers]
+    tables = {t.table_id: t for t in page_tables}
     parts: list[str] = []
     represented_tables: set[str] = set()
-    blocks = (page_blocks if page_blocks is not None else
-              [block for block in record.layout_blocks if block.page_number == page_number])
-    blocks = sorted(blocks, key=lambda block: (block.reading_order, block.page_order))
+    blocks = sorted(
+        page_blocks if page_blocks is not None else [b for b in record.layout_blocks if b.page_number == page_number],
+        key=lambda b: (b.reading_order, b.page_order),
+    )
     for block in blocks:
         if block.kind == "table" and block.table_id in tables:
-            table = tables[block.table_id]
-            parts.extend(cell.normalized_text or cell.text for cell in sorted(
-                table.cells, key=lambda cell: (cell.row_index, cell.column_index)))
-            represented_tables.add(table.table_id)
+            parts.extend(_table_cell_texts(tables[block.table_id]))
+            represented_tables.add(block.table_id)
         elif block.kind in TEXT_KINDS and block.text:
             parts.append(block.text)
     for table in tables.values():
         if table.table_id not in represented_tables:
-            parts.extend(cell.normalized_text or cell.text for cell in sorted(
-                table.cells, key=lambda cell: (cell.row_index, cell.column_index)))
+            parts.extend(_table_cell_texts(table))
     return "\n".join(parts)
 
 
@@ -368,28 +310,12 @@ def _resolve_relative_assets(record: DocumentRecord, folder: Path) -> None:
 
 
 def _copy_table(table: TableRecord, *, new_id: str, engine: str) -> TableRecord:
-    """深拷贝选中页的物理表格并重新编号单元格，避免不同引擎的 ID 冲突。
-    """
-    cells: list[TableCellRecord] = []
-    for index, cell in enumerate(table.cells, 1):
-        copy = cell.model_copy(deep=True)
-        copy.cell_id = f"{new_id}_cell_{index:04d}"
-        copy.table_id = new_id
-        cells.append(copy)
-    copied = table.model_copy(deep=True)
-    copied.table_id = new_id
-    copied.engine = engine
-    copied.cells = cells
-    return copied
-
-
-def _copy_figure(figure: FigureRecord, *, new_id: str, engine: str) -> FigureRecord:
-    """深拷贝选中页的图片，替换为统一 ID 并记录负责引擎。
-    """
-    copied = figure.model_copy(deep=True)
-    copied.figure_id = new_id
-    copied.engine = engine
-    return copied
+    """深拷贝选中页的物理表格并重新编号单元格，避免不同引擎的 ID 冲突。"""
+    cells = [
+        cell.model_copy(deep=True, update={"cell_id": f"{new_id}_cell_{i:04d}", "table_id": new_id})
+        for i, cell in enumerate(table.cells, 1)
+    ]
+    return table.model_copy(deep=True, update={"table_id": new_id, "engine": engine, "cells": cells})
 
 
 def _merge_records(*, doc_id: str, pdf: Path, base: DocumentRecord,
@@ -423,7 +349,8 @@ def _merge_records(*, doc_id: str, pdf: Path, base: DocumentRecord,
         for figure in page_figures:
             new_id = f"{doc_id}_fig_{len(record.figures) + 1:04d}"
             figure_map[(engine, figure.figure_id)] = new_id
-            record.figures.append(_copy_figure(figure, new_id=new_id, engine=engine))
+            record.figures.append(figure.model_copy(
+                deep=True, update={"figure_id": new_id, "engine": engine}))
         normalized = len(page_figures) + sum(
             len(cell.images) for table in page_tables for cell in table.cells if cell.page_number == page_no
         )
@@ -530,11 +457,7 @@ def _has_source_alignment_risk(alignment: dict[str, Any]) -> bool:
 
 
 class PageRouter:
-    """页面级路由控制器：ODL 全页初筛，风险页由 MinerU 深度解析后替换。
-    
-    原有技术备注（保留供进一步查阅）：
-    OpenDataLoader owns every page unless a page-level probe demands MinerU.
-    """
+    """页面级路由控制器：ODL 全页初筛，风险页由 MinerU 深度解析后替换。    """
 
     def __init__(self, data_dir: str | Path = "data", *, mineru_tier: str = "basic",
                  mineru_executable: str = "mineru-kit", timeout: int = 3600,
@@ -720,13 +643,11 @@ class PageRouter:
         return triggers, run, record, None
 
     @staticmethod
-    def _select_legacy_mineru_pages(decisions: list[PageDecision],
-                                    odl_record: DocumentRecord,
+    def _select_legacy_mineru_pages(decisions: list[PageDecision], odl_record: DocumentRecord,
                                     mineru_record: DocumentRecord) -> None:
         for item in decisions:
-            if item.engine != "mineru":
-                continue
-            PageRouter._select_candidate_page(item, odl_record, mineru_record)
+            if item.engine == "mineru":
+                PageRouter._select_candidate_page(item, odl_record, mineru_record)
 
     @staticmethod
     def _select_candidate_page(item: PageDecision, odl_record: DocumentRecord,
@@ -756,7 +677,9 @@ class PageRouter:
                                     mineru_alignment: dict[str, Any],
                                     degradation: str | None) -> None:
         if "forced_mineru" in item.reasons:
-            PageRouter._review_forced_candidate(item, preference)
+            if preference != "mineru":
+                item.needs_review = True
+                item.reasons.append("forced_mineru_candidate_needs_completeness_review")
             return
         if degradation:
             item.engine = "opendataloader"
@@ -781,17 +704,10 @@ class PageRouter:
             item.engine = "opendataloader"
             item.reasons.append("source_alignment_inconclusive_kept_opendataloader")
         else:
-            reason = ("parser_completeness_inconclusive" if preference == "tie"
-                      else "source_alignment_unavailable_candidate_kept_mineru")
-            item.reasons.append(reason)
+            item.reasons.append(
+                "parser_completeness_inconclusive" if preference == "tie"
+                else "source_alignment_unavailable_candidate_kept_mineru")
         item.needs_review = True
-
-    @staticmethod
-    def _review_forced_candidate(item: PageDecision, preference: str) -> None:
-        if preference == "mineru":
-            return
-        item.needs_review = True
-        item.reasons.append("forced_mineru_candidate_needs_completeness_review")
 
     def _parse_fingerprint(self, pdf: Path, source_sha256: str, *,
                            known_complex: bool, force_mineru: bool,
@@ -933,18 +849,30 @@ class PageRouter:
         """安装已准备好的布局与清单；任一替换失败时恢复原活动文件。"""
         layout_backup = active.with_name(f".{active.name}.{uuid4().hex}.bak")
         manifest_backup = manifest.with_name(f".{manifest.name}.{uuid4().hex}.bak")
-        backups = (layout_backup, manifest_backup)
+        pairs = ((candidate_layout, active, layout_backup), (candidate_manifest, manifest, manifest_backup))
         artifacts: list[tuple[Path, Path, bool, bool]] = []
         preserve_backups = False
         try:
-            artifacts = _backup_parse_artifacts(
-                active, layout_backup, manifest, manifest_backup)
-            os.replace(candidate_layout, active)
-            artifacts[0] = (*artifacts[0][:3], True)
-            os.replace(candidate_manifest, manifest)
-            artifacts[1] = (*artifacts[1][:3], True)
+            for _, target, backup in pairs:
+                existed = target.is_file()
+                if existed:
+                    shutil.copy2(target, backup)
+                artifacts.append((target, backup, existed, False))
+            for idx, (candidate, target, _) in enumerate(pairs):
+                os.replace(candidate, target)
+                artifacts[idx] = (*artifacts[idx][:3], True)
         except OSError as install_error:
-            rollback_errors = _rollback_parse_artifacts(artifacts)
+            rollback_errors: list[str] = []
+            for target, backup, had_prev, was_replaced in artifacts:
+                if not was_replaced:
+                    continue
+                try:
+                    if had_prev:
+                        os.replace(backup, target)
+                    elif target.is_file():
+                        target.unlink()
+                except OSError as exc:
+                    rollback_errors.append(f"Rollback failed ({type(exc).__name__})")
             if rollback_errors:
                 preserve_backups = True
                 raise OSError(
@@ -955,31 +883,23 @@ class PageRouter:
             raise
         finally:
             if not preserve_backups:
-                _remove_parse_backups(backups)
-
-    @staticmethod
-    def _is_engineering_drawing(pdf: Path) -> bool:
-        name = pdf.name
-        return any(keyword in name for keyword in ("爆炸图", "装配图", "电路", "接线图", "原理图"))
+                for backup in (layout_backup, manifest_backup):
+                    backup.unlink(missing_ok=True)
 
     def _should_use_vlm_for_page(
             self, pdf: Path, page_no: int,
             profile: PageProfile, record: DocumentRecord) -> bool:
         """判定单页是否属于应由 VLM 接管的工程图纸或纯大图页。"""
-        if self._is_engineering_drawing(pdf):
+        if any(kw in pdf.name for kw in ("爆炸图", "装配图", "电路", "接线图", "原理图")):
             return True
         page_tables = [t for t in record.tables if page_no in t.page_numbers]
-        page_text_chars = sum(
-            len(b.text.strip())
-            for b in record.layout_blocks
-            if b.page_number == page_no and b.kind in TEXT_KINDS and b.text
-        )
         if profile.vector_paths >= 200 and (not page_tables or profile.text_chars < 50):
             return True
-        has_picture = any(
-            b.page_number == page_no and b.kind == "picture"
-            for b in record.layout_blocks
+        page_text_chars = sum(
+            len(b.text.strip()) for b in record.layout_blocks
+            if b.page_number == page_no and b.kind in TEXT_KINDS and b.text
         )
+        has_picture = any(b.page_number == page_no and b.kind == "picture" for b in record.layout_blocks)
         return not page_tables and page_text_chars < 100 and has_picture
 
     def _supplement_cad_pages_with_vlm(
@@ -1076,17 +996,14 @@ class PageRouter:
             "selected_layout_json": str(active),
         }
     def _rebuild_logical_tables(self, record: DocumentRecord) -> list[dict[str, Any]]:
-        joined: list[dict[str, Any]] = []
         if not self.join_cross_page_tables:
-            return joined
+            return []
         rebuild_tables(record)
-        for group in record.logical_tables:
-            if len(group.source_table_ids) > 1:
-                joined.append({"table_id": group.logical_table_id,
-                               "pages": group.page_numbers,
-                               "source_table_ids": group.source_table_ids,
-                               "logical": True})
-        return joined
+        return [
+            {"table_id": g.logical_table_id, "pages": g.page_numbers,
+             "source_table_ids": g.source_table_ids, "logical": True}
+            for g in record.logical_tables if len(g.source_table_ids) > 1
+        ]
 
     @staticmethod
     def _engine_manifest(run: EngineRun | None) -> dict[str, Any] | None:

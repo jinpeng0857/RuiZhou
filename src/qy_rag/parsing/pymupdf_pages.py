@@ -1,9 +1,5 @@
 """PyMuPDF 页面资源提取。
-产出页面图片及基本元数据，供解析质量核验、定位来源和视觉关联使用。
-
-原有技术备注（保留供进一步查阅）：
-Working baseline: raw page text + full-page PNG, not a semantic parser.
-"""
+产出页面图片及基本元数据，供解析质量核验、定位来源和视觉关联使用。"""
 import hashlib
 from pathlib import Path
 from qy_rag.schemas.document import DocumentRecord, PageRecord

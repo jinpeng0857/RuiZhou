@@ -1,12 +1,5 @@
 """输入 PDF 发现工具。
-支持指定单个 PDF，也支持扫描 data/source_documents/ 中的 PDF。
-
-原有技术备注（保留供进一步查阅）：
-Find input PDFs in the data root's source_documents directory.
-
-Only top-level files are considered so generated assets (data/assets/*) are
-never mistaken for new source documents. Matching is case-insensitive.
-"""
+支持指定单个 PDF，也支持扫描 data/source_documents/ 中的 PDF。"""
 
 from pathlib import Path
 
@@ -49,28 +42,12 @@ def discover_documents(
 
 
 def discover_pdfs(data_dir: str | Path = "data") -> list[Path]:
-    """只枚举 source_documents 当前层的 PDF 并稳定排序，避免误扫描缓存。
-    
-    原有技术备注（保留供进一步查阅）：
-    Return PDF files inside *data_dir*/source_documents, sorted by filename.
-    
-        Args:
-            data_dir: The data root containing source_documents and generated artifacts.
-    
-        Raises:
-            NotADirectoryError: The supplied path exists but is not a directory.
-            FileNotFoundError: The input directory doesn't exist.
-        
-    """
+    """只枚举 source_documents 当前层的 PDF 并稳定排序，避免误扫描缓存。    """
     return discover_documents(data_dir, suffixes=frozenset({".pdf"}))
 
 
 def resolve_pdf_inputs(pdf: str | Path | None, data_dir: str | Path) -> list[Path]:
-    """有明确 PDF 路径时处理单文件；否则调用 discover_pdfs 批量发现。
-    
-    原有技术备注（保留供进一步查阅）：
-    Use an explicitly provided PDF, or discover all PDFs in *data_dir*.
-    """
+    """有明确 PDF 路径时处理单文件；否则调用 discover_pdfs 批量发现。    """
     if pdf is None:
         return discover_pdfs(data_dir)
     path = Path(pdf).expanduser()

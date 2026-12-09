@@ -1,8 +1,4 @@
-"""把 Pydantic 文档记录持久化为 UTF-8 JSON；供后续评估、切块复用。
-
-原有技术备注（保留供进一步查阅）：
-Deterministic JSON artifact writing; raw source kept separate.
-"""
+"""把 Pydantic 文档记录持久化为 UTF-8 JSON；供后续评估、切块复用。"""
 from pathlib import Path
 from pydantic import BaseModel
 

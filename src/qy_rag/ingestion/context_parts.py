@@ -1,9 +1,5 @@
 """逻辑文本的长度控制模块。
-把长段落或章节分为可控大小的文本片段，但不修改原始来源记录。
-
-原有技术备注（保留供进一步查阅）：
-Lossless token-budget subdivision of logical paragraphs and full sections.
-"""
+把长段落或章节分为可控大小的文本片段，但不修改原始来源记录。"""
 from __future__ import annotations
 
 import re

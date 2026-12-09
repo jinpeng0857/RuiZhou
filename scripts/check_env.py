@@ -1,9 +1,5 @@
 """检查本地运行条件：Python 依赖、Java、OpenDataLoader 命令及 MinerU 命令是否就绪。
-只检查存在性，不加载大型模型。
-
-原有技术备注（保留供进一步查阅）：
-Checks core local parser dependencies without loading models.
-"""
+只检查存在性，不加载大型模型。"""
 from importlib.util import find_spec
 import shutil
 

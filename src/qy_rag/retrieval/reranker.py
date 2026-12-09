@@ -1,16 +1,48 @@
-"""本地 CrossEncoder 重排器封装。"""
+"""本地 CrossEncoder 重排器封装（支持本地常驻模型服务复用）。"""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import urlparse
+
+import httpx
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _normalize_server_url(raw: str) -> str:
+    url = raw.strip().rstrip("/")
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    if parsed.scheme == "http" and (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
+        raise ValueError("QY_RAG_MODEL_SERVER_URL 仅允许 HTTPS 或 localhost/127.0.0.1 HTTP")
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported model server URL scheme: {parsed.scheme}")
+    return url
 
 
 class CrossEncoderReranker:
-    """懒加载本地 CrossEncoder（如 bge-reranker-v2-m3）并计算 query-doc 相关性分数。"""
+    """本地 CrossEncoder（如 bge-reranker-v2-m3）或常驻模型服务重排客户端。"""
 
-    def __init__(self, model_path: str | Path, *, device: str | None = None):
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        device: str | None = None,
+        model_server_url: str | None = None,
+        timeout: float = 120.0,
+    ):
         self.model_path = Path(model_path).expanduser().resolve()
         self.device = device
+        raw_url = (
+            os.getenv("QY_RAG_MODEL_SERVER_URL", "")
+            if model_server_url is None
+            else model_server_url
+        )
+        self._server_url = _normalize_server_url(raw_url)
+        self._client = httpx.Client(timeout=timeout) if self._server_url else None
         self._model = None
 
     def _load(self):
@@ -26,9 +58,24 @@ class CrossEncoderReranker:
             self._model = CrossEncoder(str(self.model_path), **kwargs)
         return self._model
 
+    def warmup(self) -> None:
+        """预热重排器：远程模式校验 /health，本地模式立即加载权重到目标设备。"""
+        if self._server_url and self._client is not None:
+            resp = self._client.get(f"{self._server_url}/health")
+            resp.raise_for_status()
+            return
+        self._load()
+
     def score(self, query: str, texts: Sequence[str]) -> list[float]:
         """返回与 texts 等长的相关性分数列表。"""
         if not texts:
             return []
+        if self._server_url and self._client is not None:
+            resp = self._client.post(
+                f"{self._server_url}/rerank",
+                json={"query": query, "texts": list(texts)},
+            )
+            resp.raise_for_status()
+            return [float(value) for value in resp.json()["scores"]]
         raw_scores = self._load().predict([(query, text) for text in texts])
         return [float(value) for value in raw_scores]
