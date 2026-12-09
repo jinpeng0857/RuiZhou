@@ -272,12 +272,14 @@ def health():
 
 
 def _check_postgres_ready() -> str:
-    """探测 PostgreSQL 连通性；未配置或不可用时返回 error。"""
+    """探测 PostgreSQL 配置、驱动与连通性；任意异常或未配置均返回 error。"""
     try:
+        from qy_rag.storage.database_config import get_database_url
+        import psycopg
+
         database_url = get_database_url()
         if not database_url:
             return "error"
-        import psycopg
         with psycopg.connect(database_url, connect_timeout=3) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
