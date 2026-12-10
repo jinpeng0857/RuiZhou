@@ -19,8 +19,11 @@ from qy_rag.agent.answerer import (
     AnswerBackendError,
     AnswerFormatError,
     AnswererConfigurationError,
+    MAX_MODEL_IMAGES_NON_VISUAL,
+    MAX_MODEL_IMAGES_VISUAL,
     OpenAICompatibleAnswerer,
     create_answer_client,
+    is_visual_query,
     load_answerer_config,
 )
 from qy_rag.schemas.api import (
@@ -111,7 +114,7 @@ async def lifespan(application: FastAPI):
         application.state.answer_model_id = None
 
 
-app = FastAPI(title="qy_rag", version="0.17.57", lifespan=lifespan)
+app = FastAPI(title="qy_rag", version="0.17.58", lifespan=lifespan)
 
 
 @app.get("/", response_class=FileResponse, include_in_schema=False)
@@ -481,6 +484,7 @@ def _build_answer_response(
     draft: AnswerDraft,
     evidence: EvidenceBundle,
     *,
+    question: str = "",
     rewritten_question: str | None = None,
     rewrite_usage: TokenUsage | None = None,
 ) -> AnswerResponse:
@@ -507,7 +511,16 @@ def _build_answer_response(
                 page_no=image.page_no,
                 original_url=image.original_url,
                 display_url=image.display_url,
-            ) for image in _selected_images(draft, evidence, selected_citations)],
+            ) for image in _selected_images(
+                draft,
+                evidence,
+                selected_citations,
+                max_images=(
+                    MAX_MODEL_IMAGES_VISUAL
+                    if is_visual_query(question)
+                    else MAX_MODEL_IMAGES_NON_VISUAL
+                ),
+            )],
             rewritten_question=rewritten_question,
             token_usage=total_usage,
         )
@@ -529,6 +542,7 @@ def _answer_response(
     return _build_answer_response(
         _generate_answer(question, evidence),
         evidence,
+        question=question,
         rewritten_question=rewritten_question,
         rewrite_usage=rewrite_usage,
     )

@@ -60,6 +60,8 @@ def _selected_images(
     draft: AnswerDraft,
     evidence: EvidenceBundle,
     citations: list[EvidenceCitation] | None = None,
+    *,
+    max_images: int | None = None,
 ) -> list[EvidenceImage]:
     """按正文引用顺序返回正式关联的全部图片，合并同一实例的引用编号。"""
     from qy_rag.agent.graph import associated_images_for_citation
@@ -85,14 +87,18 @@ def _selected_images(
         if image.render_method != "pymupdf_page"
     }
     if not pages_with_local_images:
-        return selected_images
-    return [
-        image for image in selected_images
-        if not (
-            image.render_method == "pymupdf_page"
-            and (image.doc_id, image.page_no) in pages_with_local_images
-        )
-    ]
+        filtered = selected_images
+    else:
+        filtered = [
+            image for image in selected_images
+            if not (
+                image.render_method == "pymupdf_page"
+                and (image.doc_id, image.page_no) in pages_with_local_images
+            )
+        ]
+    if max_images is not None and max_images >= 0:
+        return filtered[:max_images]
+    return filtered
 
 
 def _readable_citations(citations: list[EvidenceCitation]) -> list[AnswerCitation]:

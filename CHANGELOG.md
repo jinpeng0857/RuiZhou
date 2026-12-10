@@ -1,3 +1,23 @@
+# v0.17.58 — 限制非图文查询返回与送入模型的图片数量上限
+
+## Added
+
+- `src/qy_rag/agent/answerer.py` 新增 `is_visual_query`、`MAX_MODEL_IMAGES_NON_VISUAL = 3`、`MAX_MODEL_IMAGES_VISUAL = 6`，在 `_evidence_payload` 中按上限截断送入 LLM 的图片数。
+- `tests/test_answerer.py` 新增 `test_non_visual_query_caps_images_for_model_and_presenter`。
+
+## Changed
+
+- `src/qy_rag/api/presenters.py` 的 `_selected_images` 支持 `max_images` 上限参数；`src/qy_rag/api/main.py` 在 `_build_answer_response` 中对非显式要图问题限制最多返回 3 张高相关图（显式图文查询最多 6 张），杜绝单题返回 20 张图刷屏与 Token 浪费。
+- `src/qy_rag/api/main.py`、`pyproject.toml`、`README.md` 版本号同步更新至 `0.17.58`。
+
+## Removed
+
+- 无。
+
+## Verification
+
+- `python -m pytest -q tests/test_answerer.py tests/test_answer_api.py tests/unit/test_api_version.py`：63 passed, 1 deselected。
+
 # v0.17.57 — 裁剪 LLM 冗余背景与图片文本并限制 Reranker max_length
 
 ## Added

@@ -109,6 +109,16 @@ DEFAULT_ANSWER_MAX_TOKENS = 4096
 MAX_BACKGROUND_ITEM_CHARS = 400
 MAX_BACKGROUND_ITEMS_PER_WINDOW = 2
 MAX_IMAGE_TEXT_CHARS = 1200
+MAX_MODEL_IMAGES_NON_VISUAL = 3
+MAX_MODEL_IMAGES_VISUAL = 6
+_VISUAL_QUERY_RE = re.compile(
+    r"(原图|爆炸图|装配图|电路图|原理图|接线图|示意图|工艺图|尺寸图|结构图|图号|图签|截图|看图|调取.*图|提供.*图|图片|配图)"
+)
+
+
+def is_visual_query(question: str) -> bool:
+    """判断用户问题是否显式索要图纸、爆炸图、电路图或截图。"""
+    return bool(question and _VISUAL_QUERY_RE.search(question))
 
 
 @dataclass(frozen=True)
@@ -389,6 +399,8 @@ class OpenAICompatibleAnswerer:
                                if item.n in usable_numbers}
         evidence_windows = []
         seen_image_assets: set[str] = set()
+        image_budget = MAX_MODEL_IMAGES_VISUAL if is_visual_query(question) else MAX_MODEL_IMAGES_NON_VISUAL
+        image_count = 0
         for window in evidence.evidence_windows:
             citation = citations_by_number.get(window.rank)
             if citation is None:
@@ -399,12 +411,15 @@ class OpenAICompatibleAnswerer:
             associated_images = associated_images_for_citation(citation, window)
             images = []
             for image in associated_images:
+                if image_count >= image_budget:
+                    break
                 asset_ref = getattr(image, "asset_ref", None)
                 if asset_ref and asset_ref in seen_image_assets:
                     continue
                 if asset_ref:
                     seen_image_assets.add(asset_ref)
                 images.append(_model_image(image))
+                image_count += 1
             if not matched_text and not images:
                 continue
             evidence_windows.append({
