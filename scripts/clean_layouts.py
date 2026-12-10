@@ -83,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
                      help="record document version and cleaning artifacts in PostgreSQL")
     cli.add_argument("--business-version", default=None,
                      help="business-facing version label for source documents")
+    cli.add_argument("--fail-on-review-required", action="store_true",
+                     help="解析清单标记为 REVIEW_REQUIRED 时阻断清洗并返回非零退出码")
     args = cli.parse_args(argv)
     try:
         config = load_pipeline_config(args.config)
@@ -154,16 +156,33 @@ def _clean_layouts(args: argparse.Namespace, options: CleaningOptions) -> int:
         return 1
     # 先检查所有 interim 的解析来源，避免来源错误时只写出部分清洗结果。
     invalid = []
+    review_required_docs = []
     for layout in layouts:
         try:
             raw = json.loads(layout.read_text(encoding="utf-8"))
             ensure_supported_parser(raw.get("parser"), source=layout)
+            doc_id = raw.get("doc_id")
+            if isinstance(doc_id, str) and doc_id:
+                manifest_path = Path(args.data_dir) / "parser_runs" / doc_id / "manifest.json"
+                if manifest_path.is_file():
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if manifest.get("status") == "REVIEW_REQUIRED":
+                        review_required_docs.append(doc_id)
         except (OSError, ValueError, TypeError) as exc:
             invalid.append(type(exc).__name__)
     if invalid:
         for problem in invalid:
             print(f"ERROR: {problem}", file=sys.stderr)
         return 1
+    if review_required_docs:
+        print(
+            f"WARNING: {len(review_required_docs)} 份文档的解析清单标记为 REVIEW_REQUIRED："
+            f"{', '.join(review_required_docs)}",
+            file=sys.stderr,
+        )
+        if getattr(args, "fail_on_review_required", False):
+            print("ERROR: 已启用 --fail-on-review-required，阻断清洗。", file=sys.stderr)
+            return 1
     out_dir = Path(args.data_dir) / "cleaned"
     out_dir.mkdir(parents=True, exist_ok=True)
     state = None

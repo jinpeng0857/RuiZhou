@@ -22,11 +22,18 @@ from qy_rag.agent.graph import (
     usable_answer_citation_numbers,
 )
 from qy_rag.schemas.api import (
-    AnswerDraft, AnswerSourceProjection, EvidenceBundle, EvidenceCitation,
+    AnswerDraft,
+    AnswerSourceProjection,
+    ChatHistoryTurn,
+    EvidenceBundle,
+    EvidenceCitation,
+    TokenUsage,
+    combine_token_usage,
 )
 
 
 logger = logging.getLogger(__name__)
+REWRITE_TIMEOUT_SECONDS = 30.0
 _PART_NUMBER_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+(?![A-Za-z0-9])"
 )
@@ -61,6 +68,16 @@ ANSWER_SYSTEM_PROMPT = """你是瑞洲科技有限公司的企业设备手册问
 
 
 """
+
+
+QUERY_REWRITE_SYSTEM_PROMPT = """你是瑞洲设备技术手册问答系统的查询改写助手。
+根据最近几轮对话历史和用户最新输入，将最新输入改写成一个独立、完整、可直接用于检索设备手册与售后工单的中文问题。
+
+规则：
+1. 若用户最新输入是在补充上一轮信息（如设备型号、材料、具体现象、参数）或包含指代词（如“它”“这个报错”“那怎么调”），将其与历史关键信息合并为一句清晰完整的检索问题。
+2. 若用户最新输入明显切换了新话题、与历史无关，请原样输出最新输入，不要强行拼接旧历史。
+3. 严禁修改、省略或编造任何设备型号、零件编号、报错码或参数编号。
+4. 只输出改写后的问题文本，不要输出解释、引号或前缀。"""
 
 
 class AnswererConfigurationError(ValueError):
@@ -201,8 +218,6 @@ class OpenAICompatibleAnswerer:
     def __call__(self, question: str, evidence: EvidenceBundle) -> AnswerDraft:
         started_at = time.perf_counter()
         request_kwargs = self._request_kwargs(question, evidence)
-        if self.config.api_key is None:
-            request_kwargs["extra_headers"] = {"Authorization": Omit()}
         draft = self._generate_with_format_retry(request_kwargs, started_at)
         elapsed_ms = round((time.perf_counter() - started_at) * 1000)
         logger.info(
@@ -212,6 +227,54 @@ class OpenAICompatibleAnswerer:
         )
         return draft
 
+    def rewrite_question(
+        self,
+        question: str,
+        history: list[ChatHistoryTurn],
+    ) -> tuple[str, TokenUsage | None]:
+        """结合最近多轮对话历史，将当前输入改写为自包含的检索问题并返回本次 Token 消耗。"""
+        if not history:
+            return question, None
+        started_at = time.perf_counter()
+        recent_history = history[-8:]
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": QUERY_REWRITE_SYSTEM_PROMPT},
+            *[
+                {"role": turn.role, "content": turn.content[:600]}
+                for turn in recent_history
+            ],
+            {"role": "user", "content": f"最新输入：{question}"},
+        ]
+        request_kwargs: dict = {
+            "model": self.config.model_id,
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": 256,
+            "timeout": min(self.config.timeout_seconds, REWRITE_TIMEOUT_SECONDS),
+            "extra_body": {"enable_thinking": False},
+        }
+        if self.config.api_key is None:
+            request_kwargs["extra_headers"] = {"Authorization": Omit()}
+        response = self._call_completion(request_kwargs, started_at)
+        usage = _extract_token_usage(response)
+        rewritten = ""
+        try:
+            content = response.choices[0].message.content
+            if isinstance(content, str):
+                rewritten = re.sub(
+                    r"^\s*<think>.*?</think>\s*", "", content, flags=re.DOTALL | re.IGNORECASE
+                ).strip()
+        except (AttributeError, IndexError, TypeError):
+            rewritten = ""
+        final_question = rewritten or question
+        logger.info(
+            "query_rewrite_complete model_id=%s elapsed_ms=%d changed=%s",
+            self.config.model_id,
+            round((time.perf_counter() - started_at) * 1000),
+            final_question != question,
+        )
+        return final_question, usage
+
     def _generate_with_format_retry(
         self,
         request_kwargs: dict,
@@ -219,10 +282,14 @@ class OpenAICompatibleAnswerer:
     ) -> AnswerDraft:
         """Call chat completions and retry once with field-level schema feedback on AnswerFormatError."""
         current_kwargs = request_kwargs
+        total_usage: TokenUsage | None = None
         for attempt in range(2):
             response = self._call_completion(current_kwargs, started_at)
+            total_usage = combine_token_usage(total_usage, _extract_token_usage(response))
             try:
-                return self._parse_response(response)
+                draft = self._parse_response(response)
+                draft._token_usage = total_usage
+                return draft
             except AnswerFormatError as exc:
                 if attempt == 0:
                     summary = _format_validation_summary(exc)
@@ -301,6 +368,8 @@ class OpenAICompatibleAnswerer:
                     "schema": self.answer_schema(),
                 },
             }
+        if self.config.api_key is None:
+            body["extra_headers"] = {"Authorization": Omit()}
         return body
 
     def _evidence_payload(self, question: str, evidence: EvidenceBundle) -> dict:
@@ -407,12 +476,17 @@ class OpenAICompatibleAnswerer:
         request_kwargs = self._request_kwargs(question, evidence)
         chunks: list[str] = []
         emitted = ""
+        stream_usage: TokenUsage | None = None
         try:
-            stream = self.client.chat.completions.create(**request_kwargs, stream=True)
-            if hasattr(stream, "choices"):
-                yield ("draft", self._parse_response(stream))
-                return
+            stream = self.client.chat.completions.create(
+                **request_kwargs,
+                stream=True,
+                stream_options={"include_usage": True},
+            )
             for chunk in stream:
+                chunk_usage = _extract_token_usage(chunk)
+                if chunk_usage is not None:
+                    stream_usage = chunk_usage
                 delta_text = None
                 try:
                     delta_text = chunk.choices[0].delta.content
@@ -426,9 +500,6 @@ class OpenAICompatibleAnswerer:
                     delta = partial_answer[len(emitted):]
                     emitted = partial_answer
                     yield ("delta", delta)
-        except TypeError:
-            yield ("draft", self._generate_with_format_retry(request_kwargs, started_at))
-            return
         except OpenAIError as exc:
             status_code = getattr(exc, "status_code", None)
             if (not isinstance(status_code, int) or isinstance(status_code, bool)
@@ -445,15 +516,9 @@ class OpenAICompatibleAnswerer:
         try:
             draft = self._parse_raw_content(raw_content)
         except (TypeError, ValueError, ValidationError) as exc:
-            format_exc = AnswerFormatError("The answer model returned an invalid AnswerDraft")
-            format_exc.__cause__ = exc
-            logger.warning(
-                "answer_format_retry model_id=%s cause=%s fields=%s",
-                self.config.model_id,
-                type(exc).__name__,
-                _format_validation_summary(format_exc),
-            )
-            draft = self._generate_with_format_retry(request_kwargs, started_at)
+            self._log_failure(started_at, type(exc).__name__)
+            raise AnswerFormatError("The answer model returned an invalid AnswerDraft") from exc
+        draft._token_usage = stream_usage
         yield ("draft", draft)
 
     def _log_failure(
@@ -490,6 +555,35 @@ class OpenAICompatibleAnswerer:
             },
             "required": ["status", "answer", "citation_numbers"],
         }
+
+
+def _extract_token_usage(response: object) -> TokenUsage | None:
+    """从 OpenAI 兼容响应或流式块中提取非负整数 Token 消耗。"""
+    usage = getattr(response, "usage", None)
+    if usage is None and isinstance(response, Mapping):
+        usage = response.get("usage")
+    if usage is None:
+        return None
+    getter = usage.get if isinstance(usage, Mapping) else lambda key: getattr(usage, key, None)
+    prompt = getter("prompt_tokens")
+    completion = getter("completion_tokens")
+    total = getter("total_tokens")
+    values = [v for v in (prompt, completion, total) if isinstance(v, int) and not isinstance(v, bool) and v >= 0]
+    if not values:
+        return None
+    prompt_val = prompt if isinstance(prompt, int) and not isinstance(prompt, bool) and prompt >= 0 else 0
+    completion_val = (
+        completion if isinstance(completion, int) and not isinstance(completion, bool) and completion >= 0 else 0
+    )
+    total_val = (
+        total if isinstance(total, int) and not isinstance(total, bool) and total >= 0
+        else prompt_val + completion_val
+    )
+    return TokenUsage(
+        prompt_tokens=prompt_val,
+        completion_tokens=completion_val,
+        total_tokens=total_val,
+    )
 
 
 def _unwrap_json_fence(content: str) -> str:

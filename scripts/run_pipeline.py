@@ -38,15 +38,15 @@ def main(argv: list[str] | None = None) -> int:
     from scripts.clean_layouts import main as clean_main
     from scripts.build_chunks import main as chunk_main
     from scripts.index_chunks import main as index_main
-    def database_args(values: list[str]) -> list[str]:
+    def database_args(values: list[str], *, include_business_version: bool = True) -> list[str]:
         if args.database_url:
             values.extend(["--database-url", args.database_url])
-        if args.business_version:
+        if include_business_version and args.business_version:
             values.extend(["--business-version", args.business_version])
         return values
 
     chunk_args = ["--data-dir", args.data_dir, "--embedding-model", args.embedding_model,
-                  "--collection", args.collection]
+                  "--collection", args.collection, "--require-cleaned"]
     chunk_args.extend(image_enhancement_cli_args(enhancement_settings))
     layout_args = ["--data-dir", args.data_dir, "--config", str(args.config)]
 
@@ -57,7 +57,8 @@ def main(argv: list[str] | None = None) -> int:
         "index": lambda: index_main(database_args(["--data-dir", args.data_dir,
                                       "--embedding-model", args.embedding_model,
                                       "--device", args.device, "--qdrant-url", args.qdrant_url,
-                                      "--collection", args.collection])),
+                                      "--collection", args.collection],
+                                      include_business_version=False)),
     }
     stages = ["parse", "clean", "chunks", "index"] if args.stage == "all" else [args.stage]
     for stage in stages:

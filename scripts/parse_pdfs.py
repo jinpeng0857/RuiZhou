@@ -1,6 +1,7 @@
 """批量运行 ODL 本地 Java 与 MinerU 页面路由并保存统一布局。"""
 from __future__ import annotations
 import argparse
+import json
 from pathlib import Path
 import os
 import sys
@@ -109,6 +110,7 @@ def main(argv=None) -> int:
             return report_cli_error(exc, exit_code=1)
 
     failed = 0
+    review_required = 0
     try:
         for index, path in enumerate(pdfs, 1):
             print(f'[{index}/{len(pdfs)}] {path.name}', flush=True)
@@ -174,7 +176,19 @@ def main(argv=None) -> int:
                                               result.manifest_path, data_dir=args.data_dir,
                                               source_paths=[result.layout_path])
                 pages = 'all' if not result.escalated_pages else ','.join(map(str, result.escalated_pages))
-                print(f'  parser={result.parser} escalated_pages={pages}', flush=True)
+                parse_status = 'PROCESSED'
+                if getattr(result, 'manifest_path', None) and Path(result.manifest_path).is_file():
+                    try:
+                        manifest_data = json.loads(Path(result.manifest_path).read_text(encoding='utf-8'))
+                        if isinstance(manifest_data.get('status'), str):
+                            parse_status = manifest_data['status']
+                    except (OSError, ValueError):
+                        pass
+                elif any(getattr(d, 'needs_review', False) for d in getattr(result, 'decisions', ())):
+                    parse_status = 'REVIEW_REQUIRED'
+                if parse_status == 'REVIEW_REQUIRED':
+                    review_required += 1
+                print(f'  parser={result.parser} status={parse_status} escalated_pages={pages}', flush=True)
                 if getattr(result, 'cache_hit', False):
                     print('  cache=hit', flush=True)
                 print(f'  saved={Path(result.layout_path).name}', flush=True)
@@ -184,6 +198,7 @@ def main(argv=None) -> int:
                 if state:
                     state.finish_run(run_id, status='succeeded',
                                      result={'parser': result.parser,
+                                             'parse_status': parse_status,
                                              'escalated_pages': result.escalated_pages})
             except Exception as exc:  # noqa: BLE001 - per-file isolation is intentional
                 if state and run_id:
@@ -194,7 +209,7 @@ def main(argv=None) -> int:
         if state:
             state.close()
 
-    print(f'Completed: {len(pdfs) - failed} succeeded, {failed} failed')
+    print(f'Completed: {len(pdfs) - failed} succeeded ({review_required} review_required), {failed} failed')
     return 1 if failed else 0
 
 

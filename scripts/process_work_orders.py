@@ -1,4 +1,4 @@
-"""售后工单本地脱敏、清洗过滤与 Wiki 草稿生成脚本（支持 .xlsx / .csv，纯本地运行不联网）。
+"""售后工单本地脱敏、清洗过滤与 Wiki 生成脚本（支持 .xlsx / .csv，纯本地运行不联网）。
 
 默认删除列：工单编号、工单创建时间、工单创建方式、服务方式、服务师傅。
 清洗规则：
@@ -9,7 +9,7 @@
 
 示例：
     python -B scripts/process_work_orders.py input.xlsx
-    python -B scripts/process_work_orders.py input.xlsx --to-wiki-draft data/source_documents/wiki/aftersales_draft.md
+    python -B scripts/process_work_orders.py input.xlsx --to-wiki data/source_documents/wiki/aftersales.md
 """
 from __future__ import annotations
 
@@ -18,8 +18,13 @@ from collections import defaultdict
 import csv
 from pathlib import Path
 import re
+import sys
 
 from openpyxl import Workbook, load_workbook
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from qy_rag.parsing.markdown_parser import UNVERIFIED_WIKI_STATUS, is_verified_markdown
 
 DEFAULT_DROP_COLUMNS = (
     "工单编号",
@@ -272,12 +277,15 @@ def _dedup_ordered(items: list[str]) -> list[str]:
     return result
 
 
-def _export_wiki_draft(
+def _export_wiki(
     output_md: Path,
     headers: list[str],
     fault_rows: list[list[str]],
     maintenance_rows: list[list[str]],
 ) -> None:
+    if is_verified_markdown(output_md):
+        raise FileExistsError(f"目标文件已审核，请指定其他 Wiki 输出路径：{output_md}")
+
     col_idx = {_norm_header(name): i for i, name in enumerate(headers)}
     model_idx = col_idx.get("设备型号")
     desc_idx = col_idx.get("客户描述及要求")
@@ -295,7 +303,7 @@ def _export_wiki_draft(
         }
         - {"未标注机型"}
     )
-    title_model = all_models[0] if len(all_models) == 1 else output_md.stem
+    title_model = all_models[0] if len(all_models) == 1 else ("多机型" if all_models else "未标注机型")
     total = len(fault_rows) + len(maintenance_rows)
 
     topic_rows: dict[str, list[list[str]]] = defaultdict(list)
@@ -305,20 +313,22 @@ def _export_wiki_draft(
 
     sorted_topics = sorted(topic_rows.items(), key=lambda kv: (-len(kv[1]), kv[0]))
 
+    metadata = {
+        "wiki_id": f"AFTERSALES-{output_md.stem.upper()}",
+        "title": f"{title_model} 现场常见故障排查",
+        "models": all_models or ["通用"],
+        "category": "troubleshooting",
+        "status": UNVERIFIED_WIKI_STATUS,
+        "source_refs": [output_md.stem],
+    }
     lines = [
         "---",
-        f"wiki_id: AFTERSALES-{output_md.stem.upper()}",
-        f"title: {title_model} 现场常见故障排查（草稿）",
-        "models:",
-        *([f"  - {m}" for m in all_models] or ["  - 通用"]),
-        "category: troubleshooting",
-        "status: draft",
-        f"source_refs: [{output_md.stem}]",
+        yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False).rstrip(),
         "---",
         "",
         f"# {title_model} 常见故障与排查指南",
         "",
-        f"> 本文件由售后工单自动脱敏、归一化合并与结构化归类生成（有效工单 {total} 条：故障排查 {len(fault_rows)} 条，检修保养 {len(maintenance_rows)} 条）。严格保留工单原始事实，人工核验无误后请将 `status` 改为 `verified`。",
+        f"> 本文件由售后工单自动脱敏、归一化合并与结构化归类生成（有效工单 {total} 条：故障排查 {len(fault_rows)} 条，检修保养 {len(maintenance_rows)} 条）。",
         "",
         "## 现场常见故障",
         "",
@@ -392,8 +402,8 @@ def _export_split_by_model(
     output_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     for model in all_models:
-        md_path = output_dir / f"wiki_{_safe_filename(model)}_draft.md"
-        _export_wiki_draft(md_path, headers, faults_by_model[model], maint_by_model[model])
+        md_path = output_dir / f"wiki_{_safe_filename(model)}.md"
+        _export_wiki(md_path, headers, faults_by_model[model], maint_by_model[model])
         written.append(md_path)
     return written
 
@@ -403,12 +413,12 @@ def process_work_orders(
     output_path: str | Path | None = None,
     *,
     drop_columns: tuple[str, ...] = DEFAULT_DROP_COLUMNS,
-    wiki_draft_path: str | Path | None = None,
+    wiki_path: str | Path | None = None,
     split_by_model_dir: str | Path | None = None,
     top_models: int | None = None,
     no_filter: bool = False,
 ) -> dict[str, object]:
-    """删除指定列、按规则清洗过滤并写出结果表与过滤审计表；可选同步导出 Wiki 草稿。"""
+    """删除指定列、按规则清洗过滤并写出结果表与过滤审计表，可选同步导出 Wiki。"""
     src = Path(input_path).expanduser().resolve()
     if not src.is_file():
         raise FileNotFoundError(f"输入文件不存在：{src}")
@@ -468,8 +478,8 @@ def process_work_orders(
     if filtered_rows:
         _write_rows(filtered_out, kept_headers + ["过滤原因"], filtered_rows)
 
-    if wiki_draft_path:
-        _export_wiki_draft(Path(wiki_draft_path).expanduser().resolve(), out_headers, fault_out, maint_out)
+    if wiki_path:
+        _export_wiki(Path(wiki_path).expanduser().resolve(), out_headers, fault_out, maint_out)
 
     split_files: list[Path] = []
     if split_by_model_dir:
@@ -506,7 +516,7 @@ def process_work_orders(
 
 
 def main(argv: list[str] | None = None) -> int:
-    cli = argparse.ArgumentParser(description="售后工单本地脱敏、清洗过滤与 Wiki 草稿工具（支持 .xlsx / .csv）")
+    cli = argparse.ArgumentParser(description="售后工单本地脱敏、清洗过滤与 Wiki 生成工具（支持 .xlsx / .csv）")
     cli.add_argument("input", help="输入工单文件路径（.xlsx 或 .csv）")
     cli.add_argument("-o", "--output", default=None, help="输出文件路径（默认同目录 <原名>_cleaned.<后缀>）")
     cli.add_argument(
@@ -516,8 +526,8 @@ def main(argv: list[str] | None = None) -> int:
         help="要删除的列名列表（默认：工单编号 工单创建时间 工单创建方式 服务方式 服务师傅）",
     )
     cli.add_argument("--no-filter", action="store_true", help="仅删除指定列，不做非故障/信息不全过滤")
-    cli.add_argument("--to-wiki-draft", default=None, help="可选：同步导出为单个 status: draft 的 Markdown Wiki 草稿路径")
-    cli.add_argument("--split-by-model-dir", default=None, help="可选：按设备型号拆分导出多个 status: draft 的 Wiki 草稿目录")
+    cli.add_argument("--to-wiki", default=None, help="可选：导出单个 Markdown Wiki 的路径")
+    cli.add_argument("--split-by-model-dir", default=None, help="可选：按设备型号拆分导出 Markdown Wiki 的目录")
     cli.add_argument("--top-models", type=int, default=None, help="配合 --split-by-model-dir 使用，仅导出工单量前 N 名的主力机型")
     args = cli.parse_args(argv)
 
@@ -525,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         args.input,
         args.output,
         drop_columns=tuple(args.drop_cols),
-        wiki_draft_path=args.to_wiki_draft,
+        wiki_path=args.to_wiki,
         split_by_model_dir=args.split_by_model_dir,
         top_models=args.top_models,
         no_filter=args.no_filter,
@@ -549,10 +559,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"输出文件：{summary['output_path']}")
     if summary["filtered_path"]:
         print(f"过滤审计表（供抽查）：{summary['filtered_path']}")
-    if args.to_wiki_draft:
-        print(f"Wiki 草稿：{args.to_wiki_draft}")
+    if args.to_wiki:
+        print(f"Wiki：{args.to_wiki}")
     if summary["split_files"]:
-        print(f"已按机型拆分导出 {len(summary['split_files'])} 份 Wiki 草稿 -> {args.split_by_model_dir}")
+        print(f"已按机型拆分导出 {len(summary['split_files'])} 份 Wiki -> {args.split_by_model_dir}")
     return 0
 
 

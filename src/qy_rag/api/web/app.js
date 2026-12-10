@@ -5,7 +5,9 @@ const welcome = document.querySelector("#welcome");
 const form = document.querySelector("#question-form");
 const questionInput = document.querySelector("#question-input");
 const sendButton = document.querySelector("#send-button");
+const stopButton = document.querySelector("#stop-button");
 const statusMessage = document.querySelector("#status-message");
+const contextIndicator = document.querySelector("#context-indicator");
 const serviceStatus = document.querySelector("#service-status");
 const newChatButton = document.querySelector("#new-chat-button");
 const photoDialog = document.querySelector("#photo-dialog");
@@ -19,7 +21,24 @@ const photoZoomResetButton = document.querySelector("#photo-zoom-reset");
 
 let requestInFlight = false;
 let requestTimeoutMs = 120_000;
+let activeAbortController = null;
+let abortedByUser = false;
+const conversationHistory = [];
+const MAX_HISTORY_TURNS = 4;
 const objectUrls = new Set();
+
+function updateContextIndicator() {
+  if (!contextIndicator) return;
+  const turns = Math.floor(conversationHistory.length / 2);
+  if (turns <= 0) {
+    contextIndicator.hidden = true;
+    contextIndicator.textContent = "";
+    return;
+  }
+  const activeTurns = Math.min(turns, MAX_HISTORY_TURNS);
+  contextIndicator.textContent = `已携带最近 ${activeTurns} 轮上下文`;
+  contextIndicator.hidden = false;
+}
 
 let photoScale = 1;
 let photoOffsetX = 0;
@@ -247,31 +266,57 @@ function displayPageNumbers(values) {
     : "页码未提供";
 }
 
-function renderCitations(parent, citations) {
-  if (!Array.isArray(citations) || citations.length === 0) return;
-  const list = document.createElement("section");
+function stripCitationMarkers(text, citationNumbers) {
+  if (typeof text !== "string" || !text) return "";
+  if (!citationNumbers || citationNumbers.size === 0) return text;
+  return text.replace(/\[([1-9][0-9]*)\]/g, (match, rawNum) => {
+    const num = Number(rawNum);
+    return citationNumbers.has(num) ? "" : match;
+  });
+}
+
+function dedupeCitations(citations) {
+  if (!Array.isArray(citations) || citations.length === 0) return [];
+  const seen = new Set();
+  const unique = [];
+  for (const citation of citations) {
+    if (!citation) continue;
+    const filename = displayFilename(citation.source_pdf_name);
+    const pages = displayPageNumbers(citation.page_numbers);
+    const section = Array.isArray(citation.section_path)
+      ? citation.section_path.filter((part) => typeof part === "string" && part.trim()).join(" › ")
+      : "";
+    const key = `${filename}||${pages}||${section}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push({ filename, pages, section });
+  }
+  return unique;
+}
+
+function renderCitations(parent, citations, existingList = null) {
+  const unique = dedupeCitations(citations);
+  if (unique.length === 0) return existingList;
+  const list = existingList || document.createElement("section");
   list.className = "citation-list";
   list.setAttribute("aria-label", "回答引用来源");
-  for (const citation of citations) {
-    if (!citation || !Number.isSafeInteger(citation.n)) continue;
+  list.textContent = "";
+  for (const entry of unique) {
     const item = document.createElement("div");
     item.className = "citation-item";
-    const number = document.createElement("span");
-    number.className = "citation-number";
-    appendText(number, `[${citation.n}]`);
     const detail = document.createElement("div");
     detail.className = "citation-detail";
     const filename = document.createElement("strong");
-    appendText(filename, displayFilename(citation.source_pdf_name));
+    appendText(filename, entry.filename);
     const meta = document.createElement("span");
     meta.className = "citation-meta";
-    const section = Array.isArray(citation.section_path) ? citation.section_path.filter((part) => typeof part === "string" && part.trim()).join(" › ") : "";
-    appendText(meta, [displayPageNumbers(citation.page_numbers), section].filter(Boolean).join(" · "));
+    appendText(meta, [entry.pages, entry.section].filter(Boolean).join(" · "));
     detail.append(filename, meta);
-    item.append(number, detail);
+    item.append(detail);
     list.appendChild(item);
   }
-  if (list.childElementCount) parent.appendChild(list);
+  if (!existingList && list.childElementCount) parent.appendChild(list);
+  return list;
 }
 
 function authorizedAssetUrl(value) {
@@ -357,12 +402,18 @@ function renderResponse(content, response) {
   if (response.status === "insufficient_evidence") {
     const note = document.createElement("p");
     note.className = "insufficient-note";
-    appendText(note, "证据不足");
+    appendText(note, "证据不足 · 建议补充机型、材料或具体现象");
     content.appendChild(note);
   }
+  const citationNums = new Set(
+    Array.isArray(response.citations)
+      ? response.citations.map((item) => item?.n).filter(Number.isSafeInteger)
+      : [],
+  );
+  const cleanAnswer = stripCitationMarkers(response.answer, citationNums);
   const answer = document.createElement("div");
   answer.className = "answer-text";
-  renderMarkdown(answer, response.answer);
+  renderMarkdown(answer, cleanAnswer);
   content.appendChild(answer);
   renderCitations(content, response.citations);
   renderImages(content, response.images);
@@ -375,7 +426,7 @@ function renderResponse(content, response) {
   appendText(copyButton, "复制答案");
   copyButton.addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(response.answer);
+      await navigator.clipboard.writeText(cleanAnswer);
       copyButton.textContent = "已复制";
       window.setTimeout(() => { copyButton.textContent = "复制答案"; }, 1400);
     } catch {
@@ -383,6 +434,16 @@ function renderResponse(content, response) {
     }
   });
   tools.appendChild(copyButton);
+  const usage = response.token_usage;
+  if (usage && Number.isSafeInteger(usage.total_tokens) && usage.total_tokens >= 0) {
+    const usageBadge = document.createElement("span");
+    usageBadge.className = "token-usage-badge";
+    const totalStr = usage.total_tokens.toLocaleString("zh-CN");
+    const promptStr = Number.isSafeInteger(usage.prompt_tokens) ? usage.prompt_tokens.toLocaleString("zh-CN") : "0";
+    const completionStr = Number.isSafeInteger(usage.completion_tokens) ? usage.completion_tokens.toLocaleString("zh-CN") : "0";
+    appendText(usageBadge, `本轮 Token：${totalStr}（输入 ${promptStr} / 输出 ${completionStr}）`);
+    tools.appendChild(usageBadge);
+  }
   content.appendChild(tools);
 }
 
@@ -487,7 +548,15 @@ function createProcessPanel(parent) {
   function handleProgress(payload) {
     if (!payload || typeof payload.step !== "string") return;
     const elapsed = Number.isFinite(payload.elapsed_ms) ? ` (${(payload.elapsed_ms / 1000).toFixed(2)}s)` : "";
-    if (payload.step === "retrieve_start") {
+    if (payload.step === "rewrite_start") {
+      summaryText.textContent = payload.message || "正在结合上下文理解问题…";
+      upsertStep("rewrite", payload.message || "正在结合上下文理解问题…", "active");
+    } else if (payload.step === "rewrite_done") {
+      const label = payload.rewritten_question
+        ? `上下文改写：${payload.rewritten_question}${elapsed}`
+        : `上下文理解完成（沿用原问题）${elapsed}`;
+      upsertStep("rewrite", label, "done");
+    } else if (payload.step === "retrieve_start") {
       summaryText.textContent = payload.message || "正在检索相关手册与图纸…";
       upsertStep("retrieve", payload.message || "正在检索相关手册与图纸…", "active");
     } else if (payload.step === "retrieve_done") {
@@ -575,9 +644,13 @@ async function submitQuestion(event) {
   questionInput.style.height = "auto";
   requestInFlight = true;
   sendButton.disabled = true;
+  if (stopButton) stopButton.hidden = false;
   setStatus("正在检索资料并生成回答…", "working");
   const controller = new AbortController();
+  activeAbortController = controller;
+  abortedByUser = false;
   const timeoutId = window.setTimeout(() => controller.abort(), requestTimeoutMs);
+  const historyPayload = conversationHistory.slice(-(MAX_HISTORY_TURNS * 2));
 
   try {
     const response = await fetch("/answer/stream", {
@@ -585,7 +658,9 @@ async function submitQuestion(event) {
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify(
+        historyPayload.length ? { question, history: historyPayload } : { question }
+      ),
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -601,18 +676,25 @@ async function submitQuestion(event) {
     let finalPayload = null;
     let streamError = null;
     let streamPreview = null;
+    let rawStreamText = "";
+    const sourceNumbers = new Set();
     await consumeSseStream(response, (eventName, payload) => {
       if (eventName === "progress") {
         processPanel.handleProgress(payload);
         if (payload?.step === "retrieve_start") setStatus("正在检索相关资料…", "working");
-        else if (payload?.step === "generate_start") setStatus("正在生成回答…", "working");
+        else if (payload?.step === "retrieve_done" && Array.isArray(payload.sources)) {
+          for (const src of payload.sources) {
+            if (src && Number.isSafeInteger(src.n)) sourceNumbers.add(src.n);
+          }
+        } else if (payload?.step === "generate_start") setStatus("正在生成回答…", "working");
       } else if (eventName === "delta" && typeof payload?.delta === "string" && payload.delta) {
         if (!streamPreview) {
           streamPreview = document.createElement("div");
           streamPreview.className = "answer-text stream-preview";
           assistantMessage.content.appendChild(streamPreview);
         }
-        streamPreview.textContent += payload.delta;
+        rawStreamText += payload.delta;
+        streamPreview.textContent = stripCitationMarkers(rawStreamText, sourceNumbers);
         messageList.lastElementChild?.scrollIntoView({ block: "end", behavior: "auto" });
       } else if (eventName === "result") {
         finalPayload = payload;
@@ -630,21 +712,31 @@ async function submitQuestion(event) {
     if (!finalPayload) throw new Error("invalid_answer_response");
     processPanel.complete();
     renderResponse(assistantMessage.content, finalPayload);
+    conversationHistory.push(
+      { role: "user", content: question },
+      { role: "assistant", content: String(finalPayload.answer || "").slice(0, 800) },
+    );
+    updateContextIndicator();
     setStatus("");
   } catch (error) {
     const message = error.name === "AbortError"
-      ? `等待 ${Math.round(requestTimeoutMs / 1000)} 秒仍未收到结果，请稍后重试。`
+      ? (abortedByUser
+        ? "已停止本次生成。"
+        : `等待 ${Math.round(requestTimeoutMs / 1000)} 秒仍未收到结果，请稍后重试。`)
       : errorMessage(error.status, error.code);
     processPanel.fail(message);
     const errorNote = document.createElement("p");
     errorNote.className = "request-error";
     appendText(errorNote, message);
     assistantMessage.content.appendChild(errorNote);
-    setStatus(message, "error");
+    setStatus(message, abortedByUser ? "" : "error");
   } finally {
     window.clearTimeout(timeoutId);
+    activeAbortController = null;
+    abortedByUser = false;
     requestInFlight = false;
     sendButton.disabled = false;
+    if (stopButton) stopButton.hidden = true;
     questionInput.focus();
     messageList.lastElementChild?.scrollIntoView({ block: "end", behavior: "smooth" });
   }
@@ -710,11 +802,21 @@ window.addEventListener("pagehide", () => {
   objectUrls.clear();
 });
 
+if (stopButton) {
+  stopButton.addEventListener("click", () => {
+    if (!activeAbortController) return;
+    abortedByUser = true;
+    activeAbortController.abort();
+  });
+}
+
 if (newChatButton) {
   newChatButton.addEventListener("click", () => {
     if (requestInFlight) return;
     for (const url of objectUrls) URL.revokeObjectURL(url);
     objectUrls.clear();
+    conversationHistory.length = 0;
+    updateContextIndicator();
     messageList.replaceChildren(welcome);
     setStatus("");
     questionInput.value = "";

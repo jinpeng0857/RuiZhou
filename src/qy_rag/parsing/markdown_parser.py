@@ -21,6 +21,7 @@ from qy_rag.storage.stage_cache import file_sha256
 
 MARKDOWN_SUFFIXES = frozenset({".md"})
 VERIFIED_WIKI_STATUS = "verified"
+UNVERIFIED_WIKI_STATUS = "unverified"
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str, int]:

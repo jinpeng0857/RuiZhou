@@ -57,6 +57,17 @@ def _snapshot_path(data_dir: Path, doc_id: str, identity: str) -> Path:
     return path
 
 
+def _manifest_matches_release(manifest: Path, release_id: str) -> bool:
+    if not manifest.is_file():
+        return False
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        if json.loads(line).get("source_pdf_sha256") == release_id:
+            return True
+    return False
+
+
 def load_document_assets(data_dir: str | Path, doc_id: str, *,
                          index_generation: str | None = None,
                          release_id: str | None = None) -> list[dict[str, Any]]:
@@ -67,7 +78,7 @@ def load_document_assets(data_dir: str | Path, doc_id: str, *,
         return []
     if index_generation:
         manifest = _snapshot_path(root, doc_id, index_generation)
-    elif release_id:
+    elif release_id and not _manifest_matches_release(manifest, release_id):
         legacy = _snapshot_path(root, doc_id, release_id)
         if legacy.is_file():
             manifest = legacy
