@@ -12,6 +12,7 @@ from qy_rag.retrieval.active_releases import (
 )
 from qy_rag.retrieval.model_matching import (
     apply_model_score_weights,
+    ensure_multi_model_coverage,
     filter_conflicting_model_candidates,
 )
 from qy_rag.schemas.retrieval import (
@@ -738,6 +739,13 @@ class EvidenceRetriever:
                         else top1 * self.rerank_relative_ratio
                     )
                     selected = [reranked[0], *(c for c in reranked[1:self.k] if c.score >= cutoff)]
+                    selected = ensure_multi_model_coverage(
+                        question,
+                        reranked,
+                        selected,
+                        limit=self.k,
+                        min_score=self.min_rerank_reject_score,
+                    )
             else:
                 candidates = apply_model_score_weights(question, candidates, score_cap=float("inf"))
                 candidate_vectors = self._candidate_vectors(candidates, embeddings)

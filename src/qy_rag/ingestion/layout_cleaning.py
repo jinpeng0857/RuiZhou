@@ -890,14 +890,50 @@ def _normalize_figure_captions(cleaned: DocumentRecord, report: CleaningReport) 
             before, report, "figure_caption", figure.figure_id, figure.page_number)
 
 
+def _should_swap_inline_floating_blocks(left: LayoutBlockRecord, right: LayoutBlockRecord) -> bool:
+    """判断两个相邻段落块是否因行内嵌入式小文本框高度略大导致 x 方向逆序。"""
+    if left.kind != "paragraph" or right.kind != "paragraph":
+        return False
+    if not left.bbox or not right.bbox or len(left.bbox) != 4 or len(right.bbox) != 4:
+        return False
+    lx0, ly0, lx1, ly1 = left.bbox
+    rx0, ry0, rx1, ry1 = right.bbox
+    if lx0 <= rx0:
+        return False
+    if len((left.text or "").strip()) > 20:
+        return False
+    overlap_y = min(ly1, ry1) - max(ly0, ry0)
+    if overlap_y <= 0:
+        return False
+    l_center = (ly0 + ly1) / 2.0
+    r_center = (ry0 + ry1) / 2.0
+    max_height = max(ly1 - ly0, ry1 - ry0, 1.0)
+    return abs(l_center - r_center) <= 0.5 * max_height
+
+
+def _fix_inline_floating_block_order(blocks: list[LayoutBlockRecord]) -> list[LayoutBlockRecord]:
+    """对同一水平带内因 bbox 略高而被提前的短行内文本框按 x0 局部纠偏。"""
+    ordered = list(blocks)
+    n = len(ordered)
+    for _ in range(n):
+        swapped = False
+        for i in range(n - 1):
+            if _should_swap_inline_floating_blocks(ordered[i], ordered[i + 1]):
+                ordered[i], ordered[i + 1] = ordered[i + 1], ordered[i]
+                swapped = True
+        if not swapped:
+            break
+    return ordered
+
+
 def _reorder_cleaned_layout(cleaned: DocumentRecord) -> None:
-    # Keep parser order; bbox geometry is only used for furniture classification.
+    # Keep parser order; only fix inline floating short textboxes on the same horizontal band.
     by_page: dict[int, list[LayoutBlockRecord]] = defaultdict(list)
     for block in cleaned.layout_blocks:
         by_page[block.page_number].append(block)
     reordered = []
     for page in cleaned.pages:
-        current = by_page.get(page.page_number, [])
+        current = _fix_inline_floating_block_order(by_page.get(page.page_number, []))
         page.block_ids = [block.block_id for block in current]
         reordered.extend(current)
         for page_order, block in enumerate(current, 1):

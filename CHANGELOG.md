@@ -1,3 +1,83 @@
+# v0.17.57 — 裁剪 LLM 冗余背景与图片文本并限制 Reranker max_length
+
+## Added
+
+- `src/qy_rag/agent/answerer.py` 新增 `MAX_BACKGROUND_ITEM_CHARS = 400`、`MAX_BACKGROUND_ITEMS_PER_WINDOW = 2`、`MAX_IMAGE_TEXT_CHARS = 1200`，在 `_project_text` 与 `_evidence_payload` 中裁剪非引用背景块、限制单图 `image_text` 长度并按 `asset_ref` 去重跨窗口重复图片。
+- `src/qy_rag/retrieval/reranker.py` 新增 `DEFAULT_RERANKER_MAX_LENGTH = 1024`，在本地 `CrossEncoder` 初始化时显式传入 `max_length=1024`。
+- `tests/test_answerer.py` 新增 `test_evidence_payload_trims_background_and_deduplicates_images` 与 `test_reranker_defaults_to_bounded_max_length`。
+
+## Changed
+
+- `src/qy_rag/api/main.py`、`pyproject.toml`、`README.md` 版本号同步更新至 `0.17.57`。
+
+## Removed
+
+- 无。
+
+## Verification
+
+- `python -m pytest -q tests/test_answerer.py tests/unit/test_api_version.py`：30 passed, 1 deselected。
+- 未执行全量回归与线上耗时复测（需重启 API 服务后验证）。
+
+# v0.17.56 — 多机型对比检索增加目标机型覆盖保底
+
+## Added
+
+- `src/qy_rag/retrieval/model_matching.py` 新增 `ensure_multi_model_coverage`，在 Query 包含 2 个及以上目标机型时，确保每个在候选中存在 T1/T2 匹配且不低于拒答阈值的机型至少保留 1 条高分证据（修复 Q54 等多机型对比题被全局相对阈值截断导致某一机型完全缺失的问题）。
+- `tests/unit/test_model_matching.py` 新增 `test_ensure_multi_model_coverage_keeps_second_model_for_comparison_query`。
+
+## Changed
+
+- `src/qy_rag/retrieval/retriever.py` 在 `EvidenceRetriever.invoke` 的重排截断后调用 `ensure_multi_model_coverage`。
+
+## Removed
+
+- 无。
+
+## Verification
+
+- `python -m pytest -q tests/unit/test_model_matching.py`：6 passed。
+- 未执行全量回归及线上 60 题实测；Q19/Q53 的单文档多页/多分支缺口待本地 Qdrant 召回日志确认。
+
+# v0.17.55 — 修复行内浮动文本框阅读顺序错位与电路图 VLM 引脚误拼
+
+## Added
+
+- `src/qy_rag/ingestion/layout_cleaning.py` 新增 `_should_swap_inline_floating_blocks` 与 `_fix_inline_floating_block_order`，在 `_reorder_cleaned_layout` 中对同一水平带内因 bbox 略高而被提前的短行内文本框按 `x0` 局部纠偏（修复台达压力传感器 Q30/Q31 屏显与按键步骤时序错位）。
+- `tests/test_layout_cleaning.py` 新增 `test_clean_layout_fixes_inline_floating_textbox_reading_order` 与 `test_vlm_cad_system_prompt_guards_against_schematic_pin_guessing`。
+
+## Changed
+
+- `src/qy_rag/parsing/vlm_cad_extractor.py` 更新 `VLM_CAD_SYSTEM_PROMPT`，禁止对电路图/原理图将接口符号旁的引脚序号和邻近网络标号拼凑成端子定义写入 `callouts`（修复振动刀电路图 Q34 误导接线风险）。
+
+## Removed
+
+- 无。
+
+## Verification
+
+- `python -m pytest -q tests/test_layout_cleaning.py`：37 passed。
+- 未执行全量回归、重新清洗/VLM 重解析与线上 60 题复测（需对 `台达压力传感器的恢复及参数设置_doc.pdf` 重跑清洗入库，对 `振动刀电路_jpg.pdf` 重跑 VLM 解析入库）。
+
+# v0.17.54 — 收紧回答生成 Prompt 为紧凑工程格式与严格范围约束
+
+## Added
+
+- `tests/test_answerer.py` 新增 `test_answer_system_prompt_enforces_compact_engineering_scope_rules` 契约测试，覆盖紧凑工程格式、防整表 BOM 倾倒与防无关机型工单混入约束。
+
+## Changed
+
+- `src/qy_rag/agent/answerer.py` 更新 `ANSWER_SYSTEM_PROMPT`：锁死紧凑工程条目格式，明确禁止寒暄、复述问题和证据外通用免责声明；要求图文/零件查询仅回答所问字段与图纸定位，禁止整表倾倒无关 BOM，禁止将无关机型工单及同页无关条目写入正文或 `citation_numbers`。
+
+## Removed
+
+- 无。
+
+## Verification
+
+- `python -m pytest -q tests/test_answerer.py tests/test_answer_api.py`：59 passed, 1 deselected。
+- 未执行全量回归与线上 60 题重跑（待重启 API 后复测）。
+
 # v0.17.52 — 简化售后 Wiki 审核与生成
 
 ## Added

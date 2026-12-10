@@ -268,3 +268,50 @@ def apply_model_score_weights(
         weighted.append(type(candidate)(candidate.document, new_score))
     weighted.sort(key=lambda item: item.score, reverse=True)
     return weighted
+
+
+def ensure_multi_model_coverage(
+    question: str,
+    reranked: list[_T],
+    selected: list[_T],
+    *,
+    limit: int,
+    min_score: float = 0.0,
+) -> list[_T]:
+    """当 Query 包含多个目标机型时，确保每个在候选中存在 T1/T2 匹配的机型至少保留 1 条高分证据。"""
+    query_models = extract_model_specs(question)
+    if len(query_models) < 2 or not reranked or not selected or limit <= 0:
+        return selected
+
+    def _matches_model(candidate: _T, target: ModelSpec) -> bool:
+        doc_models = extract_document_models(
+            candidate.document.metadata,
+            getattr(candidate.document, "page_content", ""),
+        )
+        return classify_document_tier(target, doc_models) <= ModelMatchTier.T2_SERIES_COMPAT
+
+    result = list(selected)
+    protected_ids: set[int] = set()
+    for target in query_models:
+        existing = next((c for c in result if _matches_model(c, target)), None)
+        if existing is not None:
+            protected_ids.add(id(existing))
+            continue
+        best = next(
+            (c for c in reranked if c.score >= min_score and _matches_model(c, target)),
+            None,
+        )
+        if best is None:
+            continue
+        if len(result) < limit:
+            result.append(best)
+            protected_ids.add(id(best))
+        else:
+            replace_idx = next(
+                (idx for idx in range(len(result) - 1, -1, -1) if id(result[idx]) not in protected_ids),
+                None,
+            )
+            if replace_idx is not None:
+                result[replace_idx] = best
+                protected_ids.add(id(best))
+    return result

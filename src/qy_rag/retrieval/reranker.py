@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import httpx
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+DEFAULT_RERANKER_MAX_LENGTH = 1024
 
 
 def load_reranker(model_path: str | Path, *, device: str | None,
@@ -45,9 +46,11 @@ class CrossEncoderReranker:
         device: str | None = None,
         model_server_url: str | None = None,
         timeout: float = 120.0,
+        max_length: int = DEFAULT_RERANKER_MAX_LENGTH,
     ):
         self.model_path = Path(model_path).expanduser().resolve()
         self.device = device
+        self.max_length = max_length
         raw_url = (
             os.getenv("QY_RAG_MODEL_SERVER_URL", "")
             if model_server_url is None
@@ -64,6 +67,7 @@ class CrossEncoderReranker:
             kwargs: dict[str, object] = {
                 "local_files_only": True,
                 "trust_remote_code": False,
+                "max_length": self.max_length,
             }
             if self.device:
                 kwargs["device"] = self.device
