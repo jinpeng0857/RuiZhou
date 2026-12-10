@@ -13,6 +13,7 @@ from qy_rag.parsing.excel_parser import converted_xlsx_path
 from qy_rag.parsing.pdf_converter import CONVERTIBLE_TO_PDF_SUFFIXES, converted_pdf_path
 from qy_rag.storage.database_config import get_database_url
 from qy_rag.storage.stage_cache import file_sha256
+from qy_rag.storage.index_access import index_access
 
 
 def compute_active_doc_ids(data_dir: str | Path) -> set[str]:
@@ -41,6 +42,13 @@ def sync_active_documents(
 ) -> dict[str, object]:
     """扫描并可选清理已从 source_documents/ 移出的过期 doc_id。"""
     root = Path(data_dir).expanduser().resolve()
+    with index_access(root, collection, database_url):
+        return _sync_documents(root, apply, database_url, collection)
+
+
+def _sync_documents(root: Path, apply: bool, database_url: str | None,
+                    collection: str) -> dict[str, object]:
+    """调用方先持集合共享锁，再获取数据库文档锁。"""
     active_ids = compute_active_doc_ids(root)
     if not active_ids:
         raise ValueError("Refusing to prune: no active parsed documents found")
@@ -110,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.apply and args.database_url:
         from scripts.cleanup_stale_qdrant_points import main as cleanup_qdrant_main
-        cleanup_qdrant_main(["--collection", args.collection, "--database-url", args.database_url, "--apply"])
+        cleanup_qdrant_main(["--data-dir", args.data_dir, "--collection", args.collection, "--database-url", args.database_url, "--apply"])
     return 0
 
 

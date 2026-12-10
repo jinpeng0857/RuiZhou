@@ -9,6 +9,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from qy_rag.schemas.retrieval import DEFAULT_TOP_K, RetrievalParameters
 from qy_rag.storage.database_config import get_database_url
+from qy_rag.storage.index_access import index_access
 
 
 def main(argv=None) -> int:
@@ -36,10 +37,11 @@ def main(argv=None) -> int:
         store = QdrantChunkStore(embedding_path=args.embedding_model, collection=args.collection,
                                  url=args.qdrant_url, device=args.device, hybrid=True,
                                  api_key=os.getenv("QDRANT_API_KEY") or None)
-        retriever = make_retriever(store.connect(), parent_store_path=None,
-                                   k=retrieval_parameters.top_k, data_dir=args.data_dir,
-                                   database_url=args.database_url)
-        result = build_retrieval_graph(retriever).invoke({"question": " ".join(args.question)})
+        with index_access(args.data_dir, args.collection, args.database_url):
+            retriever = make_retriever(store.connect(), parent_store_path=None,
+                                       k=retrieval_parameters.top_k, data_dir=args.data_dir,
+                                       database_url=args.database_url)
+            result = build_retrieval_graph(retriever).invoke({"question": " ".join(args.question)})
         windows = result["evidence_windows"]
         print("检索到的证据窗口（此命令只检索，不生成答案）：")
         for rank, window in enumerate(windows, start=1):

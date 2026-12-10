@@ -11,6 +11,18 @@ import httpx
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+def load_reranker(model_path: str | Path, *, device: str | None,
+                  model_server_url: str) -> CrossEncoderReranker | None:
+    """按显式运行模式创建重排器，只有本地模式检查权重目录。"""
+    if not str(model_path).strip():
+        return None
+    server_url = _normalize_server_url(model_server_url)
+    path = Path(model_path).expanduser().resolve()
+    if not server_url and not path.is_dir():
+        return None
+    return CrossEncoderReranker(path, device=device, model_server_url=server_url)
+
+
 def _normalize_server_url(raw: str) -> str:
     url = raw.strip().rstrip("/")
     if not url:
@@ -63,6 +75,8 @@ class CrossEncoderReranker:
         if self._server_url and self._client is not None:
             resp = self._client.get(f"{self._server_url}/health")
             resp.raise_for_status()
+            if resp.json().get("reranker_loaded") is not True:
+                raise RuntimeError("Model server reranker is not loaded")
             return
         self._load()
 

@@ -860,13 +860,15 @@ class QdrantChunkStore:
             client = QdrantClient(url=self.url, api_key=self.api_key)
         if self.hybrid:
             self._validate_hybrid_schema(client)
-        model = BgeM3Embedder(self.embedding_path, device=self.device)
+        embedding = self.embedding
+        if embedding is None:
+            embedding = BgeM3Embedder(self.embedding_path, device=self.device).embeddings
         sparse = self._sparse_encoder() if self.hybrid else None
         return _NativeQdrantVectorStore(
             client=client,
             collection_name=self.collection,
-            embeddings=RequestCachedEmbeddings(model.embeddings),
-            hybrid=self.hybrid,
+            embeddings=RequestCachedEmbeddings(embedding),
+            retrieval_mode="hybrid" if self.hybrid else "dense",
             sparse_embedding=sparse,
         )
 
@@ -913,14 +915,14 @@ class _NativeQdrantVectorStore:
         client,
         collection_name: str,
         embeddings,
-        hybrid: bool = False,
+        retrieval_mode: str = "dense",
         sparse_embedding=None,
     ):
         self.client = client
         self.collection_name = collection_name
         self.embeddings = embeddings
         self.embedding = embeddings
-        self.hybrid = hybrid
+        self.retrieval_mode = retrieval_mode
         self.sparse_embedding = sparse_embedding
 
     def similarity_search_with_score(
@@ -930,38 +932,16 @@ class _NativeQdrantVectorStore:
         filter=None,
     ) -> list[tuple[Any, float]]:
         from langchain_core.documents import Document
-        from qdrant_client import models
 
-        dense_vector = self.embeddings.embed_query(query)
-        if self.hybrid and self.sparse_embedding is not None:
-            sparse_vec = self.sparse_embedding.embed_query(query)
-            sparse_query = models.SparseVector(
-                indices=list(sparse_vec.indices),
-                values=list(sparse_vec.values),
-            )
-            response = self.client.query_points(
-                collection_name=self.collection_name,
-                prefetch=[
-                    models.Prefetch(query=dense_vector, filter=filter, limit=k),
-                    models.Prefetch(
-                        query=sparse_query,
-                        using=_SPARSE_VECTOR_NAME,
-                        filter=filter,
-                        limit=k,
-                    ),
-                ],
-                query=models.FusionQuery(fusion=models.Fusion.RRF),
-                limit=k,
-                with_payload=True,
-            )
-        else:
-            response = self.client.query_points(
-                collection_name=self.collection_name,
-                query=dense_vector,
-                query_filter=filter,
-                limit=k,
-                with_payload=True,
-            )
+        if self.retrieval_mode != "dense":
+            raise RuntimeError("Hybrid queries must use EvidenceRetriever weighted fusion")
+        response = self.client.query_points(
+            collection_name=self.collection_name,
+            query=self.embeddings.embed_query(query),
+            query_filter=filter,
+            limit=k,
+            with_payload=True,
+        )
 
         results: list[tuple[Any, float]] = []
         for point in response.points:
@@ -977,7 +957,7 @@ class _NativeQdrantVectorStore:
             if page_content is None:
                 page_content = payload.get("content", "")
             results.append((
-                Document(page_content=str(page_content), metadata=dict(metadata)),
+                Document(page_content=str(page_content), metadata={**metadata, "_id": point.id}),
                 float(point.score),
             ))
         return results

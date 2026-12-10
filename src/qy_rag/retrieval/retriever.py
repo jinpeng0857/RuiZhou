@@ -617,6 +617,8 @@ class EvidenceRetriever:
     def _point_child(point) -> _Child:
         payload = dict(point.payload or {})
         metadata = dict(payload.get("metadata") or {})
+        if getattr(point, "id", None) is not None:
+            metadata["_id"] = point.id
         for key in ("parent_id", "chunk_id", "chunk_index", "doc_id", "release_id", "index_generation", "page_numbers", "bboxes"):
             if key not in metadata and key in payload:
                 metadata[key] = payload[key]

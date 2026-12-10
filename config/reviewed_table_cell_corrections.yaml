@@ -1,1 +1,50 @@
-manual_table_cell_corrections: []
+manual_table_cell_corrections:
+  - doc_id: 8c33f917fb892650
+    source_pdf_sha256: 8c33f917fb8926508de7bedfa4b0f1b98755bc322ec3e6d4df2f0df50bb07430
+    page_number: 6
+    cell_id: 8c33f917fb892650_table_0007_cell_0036
+    expected_text: '4 5'
+    corrected_text: '4'
+    evidence: '人工查看源 PDF 第 6 页参数表：F0-14 序号为 4。'
+  - doc_id: 8c33f917fb892650
+    source_pdf_sha256: 8c33f917fb8926508de7bedfa4b0f1b98755bc322ec3e6d4df2f0df50bb07430
+    page_number: 6
+    cell_id: 8c33f917fb892650_table_0007_cell_0043
+    expected_text: '6'
+    corrected_text: '5'
+    evidence: '人工查看源 PDF 第 6 页参数表：F0-17 序号为 5。'
+  - doc_id: 8c33f917fb892650
+    source_pdf_sha256: 8c33f917fb8926508de7bedfa4b0f1b98755bc322ec3e6d4df2f0df50bb07430
+    page_number: 6
+    cell_id: 8c33f917fb892650_table_0007_cell_0050
+    expected_text: ''
+    corrected_text: '6'
+    evidence: '人工查看源 PDF 第 6 页参数表：F0-18 序号为 6。'
+  - doc_id: 8c33f917fb892650
+    source_pdf_sha256: 8c33f917fb8926508de7bedfa4b0f1b98755bc322ec3e6d4df2f0df50bb07430
+    page_number: 6
+    cell_id: 8c33f917fb892650_table_0007_cell_0046
+    expected_text: '0.00s（m）~300.00s（m） 0.00s (m)~300.00s (m)'
+    corrected_text: '0.00s (m) ~300.00s (m)'
+    evidence: '人工查看源 PDF 第 6 页参数表：F0-17 范围为 0.00s (m) ~300.00s (m)。'
+  - doc_id: 8c33f917fb892650
+    source_pdf_sha256: 8c33f917fb8926508de7bedfa4b0f1b98755bc322ec3e6d4df2f0df50bb07430
+    page_number: 6
+    cell_id: 8c33f917fb892650_table_0007_cell_0048
+    expected_text: '机型确定 机型确定'
+    corrected_text: '机型确定'
+    evidence: '人工查看源 PDF 第 6 页参数表：F0-17 出厂设定为机型确定。'
+  - doc_id: 8c33f917fb892650
+    source_pdf_sha256: 8c33f917fb8926508de7bedfa4b0f1b98755bc322ec3e6d4df2f0df50bb07430
+    page_number: 6
+    cell_id: 8c33f917fb892650_table_0007_cell_0053
+    expected_text: '0:无功能'
+    corrected_text: '0.00s (m) ~300.00s (m)'
+    evidence: '人工查看源 PDF 第 6 页参数表：F0-18 范围为 0.00s (m) ~300.00s (m)。'
+  - doc_id: 8c33f917fb892650
+    source_pdf_sha256: 8c33f917fb8926508de7bedfa4b0f1b98755bc322ec3e6d4df2f0df50bb07430
+    page_number: 6
+    cell_id: 8c33f917fb892650_table_0007_cell_0055
+    expected_text: ''
+    corrected_text: '机型确定'
+    evidence: '人工查看源 PDF 第 6 页参数表：F0-18 出厂设定为机型确定。'

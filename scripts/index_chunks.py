@@ -278,6 +278,14 @@ def main(argv=None) -> int:
     selected_doc_ids = set(args.doc_id) if args.doc_id else None
     if args.full_reindex and not args.database_url:
         cli.error("--full-reindex requires --database-url")
+    from qy_rag.storage.index_access import index_access
+
+    with index_access(args.data_dir, args.collection, args.database_url):
+        return _index_documents(args, selected_doc_ids)
+
+
+def _index_documents(args, selected_doc_ids: set[str] | None) -> int:
+    """在集合共享锁内执行索引，集合锁先于已有文档锁。"""
     data_dir = Path(args.data_dir)
     processed = data_dir / "processed"
     child_files = sorted(processed.glob("*_chunks.jsonl"))

@@ -22,8 +22,51 @@ class EvidenceRequest(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
 
+class ChatHistoryTurn(BaseModel):
+    """单条多轮对话历史记录。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def strip_content(cls, value: Any) -> Any:
+        """在长度校验前移除历史文本首尾空白。"""
+        return value.strip() if isinstance(value, str) else value
+
+
+class TokenUsage(BaseModel):
+    """单轮问答的 LLM Token 消耗统计。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_tokens: Annotated[int, Field(ge=0)] = 0
+    completion_tokens: Annotated[int, Field(ge=0)] = 0
+    total_tokens: Annotated[int, Field(ge=0)] = 0
+
+
+def combine_token_usage(
+    first: TokenUsage | None,
+    second: TokenUsage | None,
+) -> TokenUsage | None:
+    """合并两段 LLM 调用的 Token 消耗；均为空时返回 None。"""
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return TokenUsage(
+        prompt_tokens=first.prompt_tokens + second.prompt_tokens,
+        completion_tokens=first.completion_tokens + second.completion_tokens,
+        total_tokens=first.total_tokens + second.total_tokens,
+    )
+
+
 class AnswerRequest(EvidenceRequest):
-    """问答接口沿用统一检索请求字段。"""
+    """问答接口沿用统一检索请求字段，并支持可选多轮历史。"""
+
+    history: list[ChatHistoryTurn] = Field(default_factory=list, max_length=12)
 
 
 class EvidenceImage(BaseModel):
@@ -200,6 +243,7 @@ class AnswerDraft(BaseModel):
     status: Literal["answered", "insufficient_evidence"]
     answer: str = Field(min_length=1)
     citation_numbers: list[Annotated[int, Field(ge=1)]]
+    _token_usage: TokenUsage | None = PrivateAttr(default=None)
 
     @field_validator("answer")
     @classmethod
@@ -251,6 +295,8 @@ class AnswerResponse(BaseModel):
     answer: str = Field(min_length=1)
     citations: list[AnswerCitation] = Field(default_factory=list)
     images: list[AnswerImage] = Field(default_factory=list)
+    rewritten_question: str | None = None
+    token_usage: TokenUsage | None = None
 
 
 class ApiError(BaseModel):

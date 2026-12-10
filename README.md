@@ -1,6 +1,6 @@
 # QY-RAG 运行手册
 
-**当前版本：v0.17.52**
+**当前版本：v0.17.53**
 
 以下命令在同一个 PowerShell 窗口中按顺序执行。先把原始资料放进项目的 `data/source_documents` 目录；当前流水线支持 **PDF（`.pdf`）、Word（`.docx`/`.doc`，系统自动转 PDF 后解析）、图片（`.png`/`.jpg`/`.jpeg`/`.svg`/`.bmp`/`.webp`/`.tif`/`.tiff`，系统自动转 PDF 后走 MinerU 解析）、Excel（`.xlsx`/`.xls`，直接结构化读取工作表、合并单元格与多行复合表头）以及 Markdown Wiki（`data/source_documents/wiki/*.md`，直接纳入解析与入库）**。
 - 若为纯矢量 CAD 图或复杂电路图，可在 `data/source_documents/` 放置同名 `<stem>.notes.txt`（UTF-8）补充人工说明，清洗阶段会自动注入检索上下文。

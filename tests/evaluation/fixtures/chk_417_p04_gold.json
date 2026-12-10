@@ -1,0 +1,33 @@
+{
+  "case_id": "CHK-417-P04",
+  "reviewed": true,
+  "doc_id": "417ac9b898fe7e2f",
+  "page_numbers": [4],
+  "units": [
+    {
+      "id": "P04-ITEM-1",
+      "text": "1. 气压不足，检查气压表，正常气压在 0.4-0.8mpa，见下图:",
+      "source_element_id": "417ac9b898fe7e2f_block_00023"
+    },
+    {
+      "id": "P04-ITEM-2",
+      "text": "2. 部分电磁阀或气缸故障，检查对应的气缸或电磁阀是否正常。",
+      "source_element_id": "417ac9b898fe7e2f_block_00024"
+    },
+    {
+      "id": "P04-ITEM-3",
+      "text": "3. 材料过于透气，切割非常用透气的材料时，如布、海绵，要在材料上盖薄膜以便固定材料。",
+      "source_element_id": "417ac9b898fe7e2f_block_00025"
+    },
+    {
+      "id": "P04-ITEM-4",
+      "text": "4. 切割台面是否有漏气的地方。",
+      "source_element_id": "417ac9b898fe7e2f_block_00026"
+    }
+  ],
+  "boundaries": [
+    {"after": "P04-ITEM-1", "before": "P04-ITEM-2", "policy": "required"},
+    {"after": "P04-ITEM-2", "before": "P04-ITEM-3", "policy": "required"},
+    {"after": "P04-ITEM-3", "before": "P04-ITEM-4", "policy": "required"}
+  ]
+}

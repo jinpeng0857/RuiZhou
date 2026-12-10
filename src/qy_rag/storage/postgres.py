@@ -662,6 +662,22 @@ class PostgresIngestionStateStore:
             """, (self.collection,)).fetchall()
         return [(row["doc_id"], row["source_sha256"], row["index_generation"]) for row in rows]
 
+    def list_protected_index_scopes(self) -> list[tuple[str, str, str | None]]:
+        """保留当前集合仍在使用的分块代次，包括未发布及失败待重试代次。"""
+        rows = self.connection.execute("""
+            SELECT DISTINCT c.doc_id, v.source_sha256,
+                   c.metadata->>'index_generation' AS index_generation
+            FROM qy_rag.chunks c
+            JOIN qy_rag.document_versions v ON v.id=c.document_version_id
+            JOIN qy_rag.qdrant_sync s
+              ON s.document_version_id=c.document_version_id
+             AND s.doc_id=c.doc_id AND s.chunk_id=c.chunk_id
+             AND s.collection_name=%s AND s.operation='upsert' AND s.status<>'deleted'
+            WHERE c.role='child' AND c.is_current
+            ORDER BY c.doc_id, v.source_sha256, index_generation
+        """, (self.collection,)).fetchall()
+        return [(row["doc_id"], row["source_sha256"], row["index_generation"]) for row in rows]
+
     def list_retirable_doc_ids(self, active_doc_ids: set[str]) -> list[str]:
         """列出当前集合中不在 active_doc_ids 内的所有待退役文档（含已发布、活跃版本、待发布与待同步候选）。"""
         candidates = (

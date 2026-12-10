@@ -73,26 +73,26 @@ def build_answer_graph(answerer: Callable[[str, EvidenceBundle], AnswerDraft]):
     """Build a conditional answer workflow over the shared evidence bundle."""
     def answer_node(state: AnswerState) -> dict:
         question = state.get("question", "").strip()
-        if not question:
-            raise ValueError("question is required")
         evidence = state.get("evidence")
-        if evidence is None:
-            raise ValueError("evidence is required")
-        if _has_usable_answer_evidence(evidence):
-            draft = answerer(question, evidence)
-            return {"answer": AnswerDraft.model_validate(draft)}
-        return {"answer": AnswerDraft(
-            status="insufficient_evidence",
-            answer="无法从当前检索到的可引用资料中确认这个问题。",
-            citation_numbers=[],
-        )}
+        draft = prepare_answer(question, evidence)
+        if draft is None:
+            draft = AnswerDraft.model_validate(answerer(question, evidence))
+        return {"answer": draft}
 
     return _FunctionWorkflow(answer_node)
 
 
-def _has_usable_answer_evidence(evidence: EvidenceBundle) -> bool:
-    """Require a page-backed matched source with text or an associated image."""
-    return bool(usable_answer_citation_numbers(evidence))
+def prepare_answer(question: str, evidence: EvidenceBundle | None) -> AnswerDraft | None:
+    """同步验证内部证据；无需生成时返回确定草稿，否则交给最终生成节点。"""
+    if not question.strip():
+        raise ValueError("question is required")
+    if evidence is None:
+        raise ValueError("evidence is required")
+    if usable_answer_citation_numbers(evidence):
+        return None
+    return AnswerDraft(status="insufficient_evidence",
+                       answer="无法从当前检索到的可引用资料中确认这个问题。",
+                       citation_numbers=[])
 
 
 def usable_answer_citation_numbers(evidence: EvidenceBundle) -> set[int]:
