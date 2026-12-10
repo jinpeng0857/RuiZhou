@@ -1,1 +1,0 @@
-"""Evaluation-only schema definitions."""
