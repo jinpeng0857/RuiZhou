@@ -67,13 +67,22 @@ def _preload_retrieval_models() -> None:
         return
     try:
         _, embedding_path, model_config_version, collection, url, device, api_key = _retrieval_configuration()
-        _retrieval_vectorstore(embedding_path, model_config_version, collection, url, device, api_key,
-                               os.getenv("QY_RAG_MODEL_SERVER_URL", "").strip())
+        vectorstore = _retrieval_vectorstore(
+            embedding_path, model_config_version, collection, url, device, api_key,
+            os.getenv("QY_RAG_MODEL_SERVER_URL", "").strip(),
+        )
         reranker_path = os.getenv("RERANKER_MODEL_PATH", "models/bge-reranker-v2-m3").strip()
         if reranker_path:
             reranker = _retrieval_reranker(reranker_path, device)
             if reranker is not None:
                 reranker.warmup()
+        # 轻量预热首次 embedding 推理与活动稀疏向量覆盖校验，消除首查冷启动尖刺
+        embeddings = getattr(vectorstore, "embeddings", None)
+        if embeddings is not None and callable(getattr(embeddings, "embed_query", None)):
+            embeddings.embed_query("warmup")
+        sparse_embedding = getattr(vectorstore, "sparse_embedding", None)
+        if sparse_embedding is not None and callable(getattr(sparse_embedding, "embed_query", None)):
+            sparse_embedding.embed_query("warmup")
         logger.info("retrieval_models_preloaded device=%s", device)
     except Exception as exc:
         logger.warning("retrieval_models_preload_failed error_type=%s", type(exc).__name__)
@@ -114,7 +123,7 @@ async def lifespan(application: FastAPI):
         application.state.answer_model_id = None
 
 
-app = FastAPI(title="qy_rag", version="0.17.58", lifespan=lifespan)
+app = FastAPI(title="qy_rag", version="0.17.62", lifespan=lifespan)
 
 
 @app.get("/", response_class=FileResponse, include_in_schema=False)
@@ -690,6 +699,7 @@ def _stream_answer_events(req: AnswerRequest):
         response = _build_answer_response(
             draft,
             evidence,
+            question=effective_question,
             rewritten_question=rewritten_question,
             rewrite_usage=rewrite_usage,
         )
@@ -718,6 +728,7 @@ def _stream_answer_events(req: AnswerRequest):
         response = _build_answer_response(
             draft,
             evidence,
+            question=effective_question,
             rewritten_question=rewritten_question,
             rewrite_usage=rewrite_usage,
         )

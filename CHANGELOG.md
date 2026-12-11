@@ -1,3 +1,54 @@
+# v0.17.62 — 跨窗口轮询选图、透出文档名与章节并强化防错配 Prompt
+
+## Changed
+
+- `src/qy_rag/api/presenters.py` 的 `_selected_images` 与 `src/qy_rag/agent/answerer.py` 的 `_evidence_payload` 改为跨引用/跨窗口轮询（round-robin）分配图片配额，修复前序多图配置表窗口占满 6 张上限、截断后续爆炸图整页原图的缺陷（Q33）。
+- `src/qy_rag/agent/answerer.py` 的 `_evidence_payload` 在 `citations` 中补充纯文件名 `source_pdf_name` 与 `section_path`（无独立章节时为空 `[]`），并在 `ANSWER_SYSTEM_PROMPT` 中强化多工单现象-处置严格绑定（Q01/Q54）、完整保留排查步骤（Q55）、缺条件主动追问且严禁补写单位（Q56）、电路图提示“具体端子及连线以原图为准”（Q34）及无独立章节说明（Q11）。
+- `tests/test_answerer.py` 新增 `test_selected_images_round_robin_preserves_second_citation_full_page` 与 `test_evidence_payload_exposes_source_pdf_name_and_section_path`。
+- `pyproject.toml`、`README.md`、`src/qy_rag/api/main.py` 版本号同步更新至 `0.17.62`。
+
+## Verification
+
+- `python -m pytest -q tests/test_answerer.py tests/test_answer_api.py tests/unit/test_api_version.py`：66 passed, 1 deselected（此前全量回归 515 passed, 58 deselected）。
+
+# v0.17.61 — 优化检索重排耗时：重排器 CUDA FP16 与文本截断、召回与窗口批量查询、启动预热
+
+## Changed
+
+- `src/qy_rag/retrieval/reranker.py` 在 CUDA 设备下启用 `torch.float16` 加载 `CrossEncoder`，并在重排打分前对单条文本截断至 `DEFAULT_RERANKER_MAX_CHARS = 800`（仅用于打分，不截断送入 LLM 的完整原文）。
+- `src/qy_rag/retrieval/retriever.py` 在 `_hybrid_rrf_matches` 中优先使用 `query_batch_points` 将 dense 与 sparse 两次串行请求合并为单次批量请求；新增 `_batch_window_children` 将多命中块的邻居块查询合并为单次 `scroll`，消除 N+1 RPC。
+- `src/qy_rag/api/main.py` 在 `_preload_retrieval_models` 中增加轻量 `embed_query("warmup")` 预热，消除首查冷启动尖刺。
+- `tests/unit/test_reranker_offline.py` 新增 `test_reranker_cuda_enables_fp16_and_clips_long_texts` 回归测试。
+- `pyproject.toml`、`README.md`、`src/qy_rag/api/main.py` 版本号同步更新至 `0.17.61`。
+
+## Verification
+
+- `python -m pytest -q`：514 passed, 58 deselected。
+
+# v0.17.60 — 修复整机型号被误判为零件号导致多机型对比证据被清空的缺陷
+
+## Fixed
+
+- `src/qy_rag/agent/answerer.py` 在 `_explicit_part_numbers` 中排除 `_FULL_MODEL_RE` 匹配的整机型号（如 `RZCUT-3616E-2H`、`RZCUT-1607-2H`），修复多机型对比题（如 Q54）因整机型号含两个连字符被误当成零件号硬过滤、导致另一机型（如 `RZGIC-6016EF`）证据被清空或触发误拒答的缺陷。
+- `tests/test_answerer.py` 新增 `test_explicit_part_numbers_excludes_machine_model_names` 回归测试。
+- `pyproject.toml`、`README.md`、`src/qy_rag/api/main.py` 版本号同步更新至 `0.17.60`。
+
+## Verification
+
+- `python -m pytest -q tests/test_answerer.py tests/unit/test_api_version.py`：32 passed, 1 deselected。
+
+# v0.17.59 — 微调回答 Prompt：禁止未问图签、禁止无单位数值补单位、允许按需输出文件名
+
+## Changed
+
+- `src/qy_rag/agent/answerer.py` 微调 `ANSWER_SYSTEM_PROMPT`：仅索要原图时禁止补写未问及的图签字段（Q10/Q44）；用户明确询问文档名或章节时允许输出且不得把索引路径当作原文章节（Q11）；禁止给原文无单位数值自行补写单位或将单机型个案数值泛化为通用标准（Q56）。
+- `tests/test_answerer.py` 补充对应 Prompt 契约断言。
+- `pyproject.toml`、`README.md`、`src/qy_rag/api/main.py` 版本号同步更新至 `0.17.59`。
+
+## Verification
+
+- `python -m pytest -q tests/test_answerer.py tests/unit/test_api_version.py`：31 passed, 1 deselected。
+
 # v0.17.58 — 限制非图文查询返回与送入模型的图片数量上限
 
 ## Added

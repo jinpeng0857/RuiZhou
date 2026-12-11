@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import PureWindowsPath
 from typing import Any
 
 from fastapi import HTTPException
@@ -68,8 +69,10 @@ def _selected_images(
 
     windows_by_rank = {window.rank: window for window in evidence.evidence_windows}
     selected_by_identity: dict[tuple, EvidenceImage] = {}
+    per_citation_identities: list[list[tuple]] = []
     for citation in (citations if citations is not None else _selected_citations(draft, evidence)):
         window = windows_by_rank[citation.n]
+        cit_ids: list[tuple] = []
         for image in associated_images_for_citation(citation, window):
             identity = (image.doc_id, image.source_pdf_sha256, image.asset_ref,
                         getattr(image, "asset_id", None) or image.figure_id, image.page_no)
@@ -78,19 +81,33 @@ def _selected_images(
                 selected_by_identity[identity] = image.model_copy(update={
                     "evidence_rank": citation.n, "evidence_ranks": [citation.n],
                 })
+                cit_ids.append(identity)
             elif citation.n not in selected.evidence_ranks:
                 selected.evidence_ranks.append(citation.n)
-    selected_images = list(selected_by_identity.values())
+        if cit_ids:
+            per_citation_identities.append(cit_ids)
+    # 跨引用轮询排序，避免单个多图窗口占满 max_images 配额而截断后续引用的整页原图
+    ordered_images: list[EvidenceImage] = []
+    round_idx = 0
+    while True:
+        added = False
+        for cit_ids in per_citation_identities:
+            if round_idx < len(cit_ids):
+                ordered_images.append(selected_by_identity[cit_ids[round_idx]])
+                added = True
+        if not added:
+            break
+        round_idx += 1
     pages_with_local_images = {
         (image.doc_id, image.page_no)
-        for image in selected_images
+        for image in ordered_images
         if image.render_method != "pymupdf_page"
     }
     if not pages_with_local_images:
-        filtered = selected_images
+        filtered = ordered_images
     else:
         filtered = [
-            image for image in selected_images
+            image for image in ordered_images
             if not (
                 image.render_method == "pymupdf_page"
                 and (image.doc_id, image.page_no) in pages_with_local_images
@@ -99,6 +116,16 @@ def _selected_images(
     if max_images is not None and max_images >= 0:
         return filtered[:max_images]
     return filtered
+
+
+def _fallback_source_name(*values: object) -> str | None:
+    """对非 PDF 来源（如 .md Wiki / .xlsx）提取可读文件名。"""
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            name = PureWindowsPath(value.strip()).name
+            if name:
+                return name
+    return None
 
 
 def _readable_citations(citations: list[EvidenceCitation]) -> list[AnswerCitation]:
@@ -112,7 +139,8 @@ def _readable_citations(citations: list[EvidenceCitation]) -> list[AnswerCitatio
             n=citation.n,
             source_pdf_name=(source_pdf_name(source.get("source_path"))
                              or source_pdf_name(citation.source)
-                             or source_pdf_name(source.get("source_pdf_name"))),
+                             or source_pdf_name(source.get("source_pdf_name"))
+                             or _fallback_source_name(source.get("source_path"), citation.source, source.get("source_pdf_name"))),
             page_numbers=citation.page_numbers,
             section_path=[title for title in source.get("heading_path") or [] if title.strip()],
         ))

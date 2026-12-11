@@ -10,4 +10,10 @@ models/*
 !models/.gitkeep
 data/
 data/evaluation/tmp/
+data/evaluation/runs/
 data/evaluation/runs/debug-*/
+data/evaluation/answer_quality/runs/
+data/evaluation/overlays/
+data/evaluation/diagnostics/
+data/evaluation/image_asset_region_recovery/
+data/evaluation/image_assets_full_library_review/

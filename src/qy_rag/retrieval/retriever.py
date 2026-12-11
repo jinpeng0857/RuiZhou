@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from contextlib import nullcontext
 import json
 from pathlib import Path
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -35,6 +36,55 @@ DEFAULT_RERANK_REJECT_SCORE = 0.05
 _DUPLICATE_CANDIDATE_FIELDS = (
     "page_numbers", "source_unit_ids", "page_equivalence_groups", "duplicate_sources",
 )
+_VISUAL_INTENT_RE = re.compile(
+    r"(原图|爆炸图|装配图|电路图|原理图|接线图|示意图|工艺图|尺寸图|结构图|平台图|图号|图签|图上|图纸|看图|调取.*图|提供.*图|图片|配图)"
+)
+
+
+def _is_visual_candidate(candidate: "_Candidate") -> bool:
+    metadata = candidate.document.metadata
+    if metadata.get("image_bindings") or metadata.get("asset_ref") or metadata.get("figure_ids"):
+        return True
+    name = " ".join(
+        str(metadata.get(k) or "")
+        for k in ("source_pdf_name", "title", "source_path", "source")
+    )
+    return any(tok in name for tok in ("爆炸图", "装配图", "电路图", "原理图", "接线图", "平台图"))
+
+
+def _ensure_visual_doc_coverage(
+    question: str,
+    reranked: list["_Candidate"],
+    selected: list["_Candidate"],
+    *,
+    limit: int,
+    min_score: float,
+    min_visual: int = 2,
+) -> list["_Candidate"]:
+    """当问题含图纸/原图意图但当前窗口全被纯文本工单占满时，从重排候选中保底保留最多 min_visual 条图纸候选。"""
+    if not _VISUAL_INTENT_RE.search(question or "") or not reranked or not selected or limit <= 0:
+        return selected
+    if any(_is_visual_candidate(c) for c in selected):
+        return selected
+    selected_ids = {id(c) for c in selected}
+    visuals = [
+        c for c in reranked
+        if id(c) not in selected_ids and c.score >= min_score and _is_visual_candidate(c)
+    ][:min_visual]
+    if not visuals:
+        return selected
+    result = list(selected)
+    for item in visuals:
+        if len(result) < limit:
+            result.append(item)
+        elif len(result) > 1:
+            replace_idx = next(
+                (i for i in range(len(result) - 1, 0, -1) if not _is_visual_candidate(result[i])),
+                None,
+            )
+            if replace_idx is not None:
+                result[replace_idx] = item
+    return result
 
 
 def _weighted_rrf_fuse(
@@ -513,17 +563,45 @@ class EvidenceRetriever:
 
         dense_vec = embeddings.embed_query(question)
         sparse_vec = sparse_embedding.embed_query(question)
-        dense_res = client.query_points(
-            collection_name=collection, query=dense_vec,
-            using=getattr(self.vectorstore, "vector_name", "") or None,
-            query_filter=active_filter, limit=self.dense_top_k, with_payload=True,
-        ).points
-        sparse_res = client.query_points(
-            collection_name=collection,
-            query=models.SparseVector(indices=list(sparse_vec.indices), values=list(sparse_vec.values)),
-            using=getattr(self.vectorstore, "sparse_vector_name", "langchain-sparse"),
-            query_filter=active_filter, limit=self.sparse_top_k, with_payload=True,
-        ).points
+        dense_using = getattr(self.vectorstore, "vector_name", "") or None
+        sparse_using = getattr(self.vectorstore, "sparse_vector_name", "langchain-sparse")
+        sparse_query = models.SparseVector(
+            indices=list(sparse_vec.indices), values=list(sparse_vec.values),
+        )
+        if callable(getattr(client, "query_batch_points", None)):
+            batch_res = client.query_batch_points(
+                collection_name=collection,
+                requests=[
+                    models.QueryRequest(
+                        query=dense_vec,
+                        using=dense_using,
+                        filter=active_filter,
+                        limit=self.dense_top_k,
+                        with_payload=True,
+                    ),
+                    models.QueryRequest(
+                        query=sparse_query,
+                        using=sparse_using,
+                        filter=active_filter,
+                        limit=self.sparse_top_k,
+                        with_payload=True,
+                    ),
+                ],
+            )
+            dense_res = batch_res[0].points
+            sparse_res = batch_res[1].points
+        else:
+            dense_res = client.query_points(
+                collection_name=collection, query=dense_vec,
+                using=dense_using,
+                query_filter=active_filter, limit=self.dense_top_k, with_payload=True,
+            ).points
+            sparse_res = client.query_points(
+                collection_name=collection,
+                query=sparse_query,
+                using=sparse_using,
+                query_filter=active_filter, limit=self.sparse_top_k, with_payload=True,
+            ).points
         to_matches = lambda pts: [(self._point_child(p), float(p.score)) for p in pts]
         return _weighted_rrf_fuse(
             to_matches(dense_res), to_matches(sparse_res),
@@ -626,8 +704,70 @@ class EvidenceRetriever:
         content = payload.get("page_content") or payload.get("content") or ""
         return _Child(str(content), metadata)
 
-    def _evidence_window(self, hit: Any, parent_metadata: dict | None = None) -> EvidenceWindow:
-        children = self._window_children(hit)
+    def _batch_window_children(self, hits: list[Any]) -> dict[int, list[_Child]]:
+        """将多个命中块的邻居块查询合并为单次 Qdrant scroll，消除 N+1 RPC。"""
+        result: dict[int, list[_Child]] = {}
+        client = getattr(self.vectorstore, "client", None)
+        collection = getattr(self.vectorstore, "collection_name", None)
+        query_items: list[tuple[int, Any, _ParentKey, int, bool, Any]] = []
+        total_limit = 0
+        for idx, hit in enumerate(hits):
+            metadata = hit.metadata
+            parent_id, center = metadata.get("parent_id"), metadata.get("chunk_index")
+            matched = _Child(hit.page_content, dict(metadata))
+            if (client is None or collection is None or not parent_id or not metadata.get("doc_id")
+                    or type(center) is not int or not metadata.get("chunk_id")):
+                result[idx] = [matched]
+                continue
+            expand_full_parent = metadata.get("element_type") == "table"
+            limit = _MAX_TABLE_PARENT_CHILDREN if expand_full_parent else 2 * self.window_radius + 1
+            total_limit += limit
+            query_items.append((
+                idx, hit, _parent_key(hit), center, expand_full_parent,
+                _window_filter(hit, self.window_radius, expand_full_parent=expand_full_parent),
+            ))
+        if not query_items:
+            return result
+        if len(query_items) == 1:
+            idx, hit, *_ = query_items[0]
+            result[idx] = self._window_children(hit)
+            return result
+
+        from qdrant_client import models
+
+        combined_filter = models.Filter(should=[item[5] for item in query_items])
+        points, _ = client.scroll(
+            collection_name=collection,
+            scroll_filter=combined_filter,
+            limit=total_limit,
+            with_payload=True,
+            with_vectors=False,
+        )
+        points_by_parent: dict[_ParentKey, list[_Child]] = {}
+        for point in points:
+            child = self._point_child(point)
+            points_by_parent.setdefault(_parent_key(child), []).append(child)
+
+        for idx, hit, parent_key, center, expand_full_parent, _flt in query_items:
+            metadata = hit.metadata
+            children = {metadata["chunk_id"]: _Child(hit.page_content, dict(metadata))}
+            for child in points_by_parent.get(parent_key, ()):
+                index = child.metadata.get("chunk_index")
+                chunk_id = child.metadata.get("chunk_id")
+                if (chunk_id and type(index) is int
+                        and (expand_full_parent or abs(center - index) <= self.window_radius)):
+                    children.setdefault(chunk_id, child)
+            result[idx] = sorted(children.values(), key=lambda child: child.metadata["chunk_index"])
+        return result
+
+    def _evidence_window(
+        self,
+        hit: Any,
+        parent_metadata: dict | None = None,
+        *,
+        preloaded_children: list[_Child] | None = None,
+    ) -> EvidenceWindow:
+        children = preloaded_children if preloaded_children is not None else self._window_children(hit)
         metadata = dict(hit.metadata)
         matched_source = _source_record(hit.metadata)
         sources = [_source_record(child.metadata) for child in children]
@@ -746,6 +886,13 @@ class EvidenceRetriever:
                         limit=self.k,
                         min_score=self.min_rerank_reject_score,
                     )
+                    selected = _ensure_visual_doc_coverage(
+                        question,
+                        reranked,
+                        selected,
+                        limit=self.k,
+                        min_score=self.min_rerank_reject_score,
+                    )
             else:
                 candidates = apply_model_score_weights(question, candidates, score_cap=float("inf"))
                 candidate_vectors = self._candidate_vectors(candidates, embeddings)
@@ -754,11 +901,14 @@ class EvidenceRetriever:
                     document_vectors=candidate_vectors,
                 )
         parents = self._parent_metadata(selected)
+        batch_children = self._batch_window_children([candidate.document for candidate in selected])
         windows = []
-        for candidate in selected:
+        for idx, candidate in enumerate(selected):
             metadata = candidate.document.metadata
             key = self._parent_request(metadata)
-            window = self._evidence_window(candidate.document, parents.get(key))
+            window = self._evidence_window(
+                candidate.document, parents.get(key), preloaded_children=batch_children.get(idx),
+            )
             window.metadata["retrieval_score"] = candidate.score
             windows.append(window)
         return windows
