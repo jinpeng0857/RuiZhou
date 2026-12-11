@@ -1,4 +1,4 @@
-"""离线单元测试：验证 LLM 请求参数最小交集、可选开关、无 usage 流式兼容与 400 错误日志。"""
+"""离线单元测试：验证 LLM 请求参数最小交集、可选结构化输出和无 usage 响应与 400 错误日志。"""
 from __future__ import annotations
 
 import json
@@ -73,15 +73,11 @@ def _base_env(**extra: str) -> dict[str, str]:
     }
 
 
-def test_default_config_omits_extra_body_and_stream_options():
+def test_default_config_uses_prompt_without_optional_parameters():
     captured: list[dict] = []
 
     def handler(**kwargs):
         captured.append(kwargs)
-        if kwargs.get("stream"):
-            return iter([
-                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content='{"status":"answered","answer":"正常气压为0.4-0.8MPa [1]","citation_numbers":[1]}'))]),
-            ])
         if kwargs["max_tokens"] == 256:
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="气压标准是多少？"))])
         return SimpleNamespace(
@@ -92,63 +88,42 @@ def test_default_config_omits_extra_body_and_stream_options():
             })))]
         )
 
-    config = load_answerer_config(_base_env(QY_RAG_ANSWER_RESPONSE_FORMAT="prompt"))
+    config = load_answerer_config(_base_env())
     assert config is not None
+    assert config.response_format == "prompt"
     answerer = OpenAICompatibleAnswerer(_MockClient(handler), config, "sys")
 
     answerer.rewrite_question("那气压呢？", [ChatHistoryTurn(role="user", content="切海绵吸不牢")])
     answerer("气压多少？", _evidence())
-    events = list(answerer.generate_stream("气压多少？", _evidence()))
 
-    assert len(captured) == 3
+    assert len(captured) == 2
     for req in captured:
         assert "extra_body" not in req
         assert "stream_options" not in req
         assert "response_format" not in req
-    assert any(kind == "draft" for kind, _ in events)
 
 
-def test_explicit_env_flags_attach_extra_body_and_stream_options():
-    captured: list[dict] = []
+def test_explicit_config_attaches_thinking_flag_and_response_format():
+    captured = []
 
     def handler(**kwargs):
         captured.append(kwargs)
-        if kwargs.get("stream"):
-            return iter([
-                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content='{"status":"answered","answer":"ok [1]","citation_numbers":[1]}'))]),
-            ])
-        return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content='{"status":"answered","answer":"ok [1]","citation_numbers":[1]}'))]
-        )
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content='{"status":"answered","answer":"ok [1]","citation_numbers":[1]}',
+        ))])
 
     config = load_answerer_config(_base_env(
         QY_RAG_ANSWER_DISABLE_THINKING="1",
-        QY_RAG_ANSWER_STREAM_INCLUDE_USAGE="1",
+        QY_RAG_ANSWER_RESPONSE_FORMAT="json_object",
     ))
     assert config is not None
     answerer = OpenAICompatibleAnswerer(_MockClient(handler), config, "sys")
 
-    answerer("气压多少？", _evidence())
-    list(answerer.generate_stream("气压多少？", _evidence()))
+    draft = answerer("气压多少？", _evidence())
 
     assert captured[0]["extra_body"] == {"enable_thinking": False}
-    assert "stream_options" not in captured[0]
-    assert captured[1]["extra_body"] == {"enable_thinking": False}
-    assert captured[1]["stream_options"] == {"include_usage": True}
-
-
-def test_stream_without_usage_completes_cleanly():
-    def handler(**kwargs):
-        return iter([
-            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content='{"status":"answered","answer":"正常气压为0.4-0.8MPa [1]","citation_numbers":[1]}'))]),
-        ])
-
-    config = load_answerer_config(_base_env())
-    assert config is not None
-    answerer = OpenAICompatibleAnswerer(_MockClient(handler), config, "sys")
-    drafts = [item for kind, item in answerer.generate_stream("气压多少？", _evidence()) if kind == "draft"]
-    assert len(drafts) == 1
-    assert drafts[0]._token_usage is None
+    assert captured[0]["response_format"] == {"type": "json_object"}
+    assert draft._token_usage is None
 
 
 def test_bad_request_error_logs_upstream_detail_without_secret(caplog):

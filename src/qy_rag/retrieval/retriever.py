@@ -42,14 +42,8 @@ _VISUAL_INTENT_RE = re.compile(
 
 
 def _is_visual_candidate(candidate: "_Candidate") -> bool:
-    metadata = candidate.document.metadata
-    if metadata.get("image_bindings") or metadata.get("asset_ref") or metadata.get("figure_ids"):
-        return True
-    name = " ".join(
-        str(metadata.get(k) or "")
-        for k in ("source_pdf_name", "title", "source_path", "source")
-    )
-    return any(tok in name for tok in ("爆炸图", "装配图", "电路图", "原理图", "接线图", "平台图"))
+    """仅接受适用于当前命中块来源的正式图文绑定。"""
+    return bool(select_image_bindings(candidate.document.metadata))
 
 
 def _ensure_visual_doc_coverage(

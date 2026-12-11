@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
+import re
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from openai import OpenAI
+from openai.types.chat import ChatCompletionContentPartParam, ChatCompletionMessageParam
 from pydantic import BaseModel, Field, ValidationError
 import pymupdf
 
@@ -54,6 +58,27 @@ class VlmConfig:
     api_key: str
     model_id: str
     timeout_seconds: float = 120.0
+    response_format: str = "prompt"
+
+    def __post_init__(self) -> None:
+        """验证输出模式，并使用无凭据的规范化 Chat Completions 基础地址。"""
+        parsed = urlsplit(self.api_url.strip())
+        host = parsed.hostname
+        loopback = host in {"localhost", "127.0.0.1", "::1"}
+        if not host or not (parsed.scheme == "https" or (parsed.scheme == "http" and loopback)):
+            raise ValueError("VLM_API_URL must use HTTPS for remote endpoints")
+        if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+            raise ValueError("VLM_API_URL must omit credentials, query parameters and fragments")
+        if self.api_key and self.api_key in unquote(parsed.path):
+            raise ValueError("VLM_API_URL must omit credentials")
+        if self.response_format not in {"prompt", "json_object"}:
+            raise ValueError("VLM_RESPONSE_FORMAT must be prompt or json_object")
+        port = parsed.port
+        authority = f"[{host}]" if ":" in host else host
+        if port is not None and port != (443 if parsed.scheme == "https" else 80):
+            authority += f":{port}"
+        base_url = urlunsplit((parsed.scheme, authority, parsed.path.rstrip("/"), "", ""))
+        object.__setattr__(self, "api_url", base_url)
 
 
 class CadBomRow(BaseModel):
@@ -88,7 +113,7 @@ class VlmExtractionResult:
     total_tokens: int | None = None
 
 
-def load_vlm_config(env: dict[str, str] | None = None) -> VlmConfig:
+def load_vlm_config(env: Mapping[str, str] | None = None) -> VlmConfig:
     """从环境变量读取并校验 VLM 配置（缺失或非法时直接抛出 ValueError）。"""
     source = os.environ if env is None else env
     api_url = source.get("VLM_API_URL", "").strip()
@@ -103,17 +128,11 @@ def load_vlm_config(env: dict[str, str] | None = None) -> VlmConfig:
     if not model_id:
         raise ValueError("Missing required environment variable: VLM_MODEL_ID")
 
-    parsed = urlsplit(api_url)
-    host = (parsed.hostname or "").lower()
-    is_local = host in {"localhost", "127.0.0.1", "::1"}
-    if parsed.scheme not in {"http", "https"} or (parsed.scheme == "http" and not is_local):
-        raise ValueError("VLM_API_URL must use HTTPS for remote endpoints")
-
     try:
         timeout = float(raw_timeout)
     except ValueError as exc:
         raise ValueError("VLM_TIMEOUT_SECONDS must be a positive number") from exc
-    if timeout <= 0:
+    if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("VLM_TIMEOUT_SECONDS must be greater than 0")
 
     return VlmConfig(
@@ -121,10 +140,11 @@ def load_vlm_config(env: dict[str, str] | None = None) -> VlmConfig:
         api_key=api_key,
         model_id=model_id,
         timeout_seconds=timeout,
+        response_format=source.get("VLM_RESPONSE_FORMAT", "prompt").strip().lower(),
     )
 
 
-def try_load_vlm_config(env: dict[str, str] | None = None) -> VlmConfig | None:
+def try_load_vlm_config(env: Mapping[str, str] | None = None) -> VlmConfig | None:
     """若未配置 VLM_API_URL 则返回 None；已配置时严格校验并返回 VlmConfig。"""
     source = os.environ if env is None else env
     if not source.get("VLM_API_URL", "").strip():
@@ -200,7 +220,7 @@ def extract_cad_page_with_vlm(
         include_bom_crops=include_bom_crops,
     )
 
-    user_content: list[dict[str, Any]] = [
+    user_content: list[ChatCompletionContentPartParam] = [
         {
             "type": "text",
             "text": (
@@ -222,14 +242,18 @@ def extract_cad_page_with_vlm(
         api_key=resolved_config.api_key,
         timeout=resolved_config.timeout_seconds,
     )
+    response_options: dict[str, Any] = {}
+    if resolved_config.response_format == "json_object":
+        response_options["response_format"] = {"type": "json_object"}
+    messages: list[ChatCompletionMessageParam] = [
+        {"role": "system", "content": VLM_CAD_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
     response = api_client.chat.completions.create(
         model=resolved_config.model_id,
-        messages=[
-            {"role": "system", "content": VLM_CAD_SYSTEM_PROMPT},
-            {"role": "user", "content": user_content},
-        ],
+        messages=messages,
         temperature=0.0,
-        response_format={"type": "json_object"},
+        **response_options,
     )
     raw_content = response.choices[0].message.content if response.choices else None
     if not raw_content or not isinstance(raw_content, str):
@@ -274,6 +298,38 @@ def format_extraction_markdown(extraction: CadPageExtraction) -> str:
         lines.append("\n## 图面标注")
         lines.extend(f"- {callout}" for callout in extraction.callouts)
     return "\n".join(lines).strip()
+
+
+def page_has_bom(record: DocumentRecord, page_no: int, *, require_complete: bool = True) -> bool:
+    """通过同页 BOM 表头与物料数据识别已解析的明细表。"""
+    for table in record.tables:
+        if page_no not in table.page_numbers or table.num_cols < 2:
+            continue
+        rows: dict[int, dict[int, str]] = {}
+        for cell in table.cells:
+            if cell.page_number != page_no and not (cell.page_number is None and table.page_numbers == [page_no]):
+                continue
+            text = re.sub(r"\s+", "", cell.text).casefold()
+            if text:
+                rows.setdefault(cell.row_index, {})[cell.column_index] = text
+        for header_index, header in sorted(rows.items()):
+            quantities = {col for col, text in header.items()
+                          if "数量" in text or text in {"件数", "用量", "qty", "quantity"}}
+            identities = {col for col, text in header.items()
+                          if any(token in text for token in ("零件号", "代号", "图号", "物料编码", "名称", "编号",
+                                                             "partno", "partnumber", "description"))
+                          or text in {"name", "品名", "物料号"}}
+            identities.difference_update(quantities)
+            if not quantities or not identities:
+                continue
+            data_rows = [row for index, row in rows.items() if index > header_index and not re.match(
+                r"^(?:合计|总计|小计|备注|subtotal|total)(?:[:：]|$)", row[min(row)])]
+            if not require_complete:
+                return True
+            if data_rows and all(quantities.intersection(row) and identities.intersection(row)
+                                 for row in data_rows):
+                return True
+    return False
 
 
 def apply_vlm_cad_extraction_to_record(
@@ -323,8 +379,9 @@ def apply_vlm_cad_extraction_to_record(
     elif extraction.drawing_number:
         _append_block("paragraph", "text", f"图号：{extraction.drawing_number}")
 
-    if extraction.bom_rows:
-        table_id = f"{prefix}_bom_table"
+    table_id = f"{prefix}_bom_table"
+    if (extraction.bom_rows and not page_has_bom(record, page_no, require_complete=False)
+            and all(table.table_id != table_id for table in record.tables)):
         headers = ["序号", "代号/零件号", "名称", "数量", "规格", "备注"]
         cells: list[TableCellRecord] = []
         for col_idx, header in enumerate(headers):

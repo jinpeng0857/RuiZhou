@@ -41,11 +41,12 @@ class PageProfile:
     width: float = 0.0
     height: float = 0.0
     text_chars: int = 0
-    image_count: int = 0
-    image_area_ratio: float = 0.0
-    vector_paths: int = 0
+    image_count: int | None = 0
+    image_area_ratio: float | None = 0.0
+    vector_paths: int | None = 0
     tables: list[TableGeometry] = field(default_factory=list)
     landscape: bool = False
+    detection_errors: dict[str, str] = field(default_factory=dict)
 
     @property
     def has_text_layer(self) -> bool:
@@ -57,25 +58,26 @@ class PageProfile:
     def looks_scanned(self) -> bool:
         """结合文本层和图片覆盖率判断页面是否更像扫描件。
         """
-        return self.text_chars < MIN_TEXT_LAYER_CHARS and self.image_area_ratio >= 0.45
+        return (self.text_chars < MIN_TEXT_LAYER_CHARS
+                and self.image_area_ratio is not None and self.image_area_ratio >= 0.45)
 
     @property
-    def tables_detected(self) -> int:
+    def tables_detected(self) -> int | None:
         """判断原始 PDF 几何检测是否发现疑似表格。
         """
-        return len(self.tables)
+        return None if "tables" in self.detection_errors else len(self.tables)
 
     @property
-    def table_rows(self) -> int:
+    def table_rows(self) -> int | None:
         """返回页面几何候选表格的行数信息。
         """
-        return max((table.rows for table in self.tables), default=0)
+        return None if "tables" in self.detection_errors else max((table.rows for table in self.tables), default=0)
 
     @property
-    def table_cols(self) -> int:
+    def table_cols(self) -> int | None:
         """返回页面几何候选表格的列数信息。
         """
-        return max((table.cols for table in self.tables), default=0)
+        return None if "tables" in self.detection_errors else max((table.cols for table in self.tables), default=0)
 
     def as_dict(self) -> dict[str, Any]:
         """将数据模型转换为便于写日志与 JSON 的字典。
@@ -90,6 +92,7 @@ class PageProfile:
             "table_rows": self.table_rows, "table_cols": self.table_cols,
             "tables": [table.as_dict() for table in self.tables],
             "landscape": self.landscape,
+            "detection_errors": dict(self.detection_errors),
         }
 
 
@@ -108,39 +111,37 @@ def profile_pdf(pdf_path: str | Path, *, detect_tables: bool = True,
             profile = PageProfile(page_number=index, width=width, height=height,
                                   text_chars=normalized_char_count(page.get_text("text")),
                                   landscape=width > height)
-            info: list[dict[str, Any]] = []
             try:
                 info = list(page.get_image_info())
-            except (RuntimeError, ValueError, AttributeError):
-                info = []
-            area = 0.0
-            for item in info:
-                bbox = item.get("bbox")
-                if bbox:
-                    area += max(0.0, float(bbox[2]) - float(bbox[0])) * \
-                            max(0.0, float(bbox[3]) - float(bbox[1]))
-            page_area = width * height
-            profile.image_count = len(info)
-            if page_area:
-                profile.image_area_ratio = round(min(1.0, area / page_area), 4)
+                area = 0.0
+                for item in info:
+                    bbox = item.get("bbox")
+                    if bbox:
+                        area += max(0.0, float(bbox[2]) - float(bbox[0])) * \
+                                max(0.0, float(bbox[3]) - float(bbox[1]))
+                profile.image_count = len(info)
+                if width * height:
+                    profile.image_area_ratio = round(min(1.0, area / (width * height)), 4)
+            except (RuntimeError, ValueError, AttributeError, TypeError, IndexError) as exc:
+                profile.detection_errors["images"] = type(exc).__name__
+                profile.image_count = None
+                profile.image_area_ratio = None
             try:
                 profile.vector_paths = len(page.get_drawings())
-            except (RuntimeError, ValueError, AttributeError):
-                profile.vector_paths = 0
+            except (RuntimeError, ValueError, AttributeError, TypeError) as exc:
+                profile.detection_errors["vectors"] = type(exc).__name__
+                profile.vector_paths = None
             if detect_tables:
-                finder = getattr(page, "find_tables", None)
-                if finder is not None:
-                    try:
-                        found = finder()
-                        for table in getattr(found, "tables", []) or []:
-                            rows = int(getattr(table, "row_count", 0) or 0)
-                            cols = int(getattr(table, "col_count", 0) or 0)
-                            if rows < 2 or cols < 2:
-                                continue
-                            raw_bbox = getattr(table, "bbox", None)
-                            bbox = [float(v) for v in raw_bbox] if raw_bbox else None
-                            profile.tables.append(TableGeometry(index, rows, cols, bbox))
-                    except (RuntimeError, ValueError, AttributeError):
-                        pass
+                try:
+                    tables = []
+                    for table in page.find_tables().tables:
+                        rows, cols = table.row_count, table.col_count
+                        if rows < 2 or cols < 2:
+                            continue
+                        bbox = [float(value) for value in table.bbox] if table.bbox else None
+                        tables.append(TableGeometry(index, rows, cols, bbox))
+                    profile.tables = tables
+                except (RuntimeError, ValueError, AttributeError, TypeError) as exc:
+                    profile.detection_errors["tables"] = type(exc).__name__
             profiles[index] = profile
     return profiles

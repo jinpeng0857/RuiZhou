@@ -4,11 +4,12 @@
 from __future__ import annotations
 from contextlib import asynccontextmanager
 import logging
-import math
 import os
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
+from traceback import extract_tb
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,14 +19,19 @@ from qy_rag.agent.answerer import (
     ANSWER_SYSTEM_PROMPT,
     AnswerBackendError,
     AnswerFormatError,
+    AnswererConfig,
     AnswererConfigurationError,
+    MAX_ANSWER_FORMAT_ATTEMPTS,
     MAX_MODEL_IMAGES_NON_VISUAL,
     MAX_MODEL_IMAGES_VISUAL,
     OpenAICompatibleAnswerer,
+    REWRITE_TIMEOUT_SECONDS,
     create_answer_client,
     is_visual_query,
     load_answerer_config,
+    redact_error_detail,
 )
+from qy_rag.agent.graph import usable_answer_citation_numbers
 from qy_rag.schemas.api import (
     AnswerDraft,
     AnswerContextChunk,
@@ -53,12 +59,30 @@ from qy_rag.api.presenters import (
     _selected_citations,
     _selected_images,
 )
-from qy_rag.storage.database_config import get_database_url
+from qy_rag.storage import database_config
 from qy_rag.storage.index_access import index_access
 
 logger = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).resolve().parent / "web"
 INSUFFICIENT_EVIDENCE_ANSWER = "无法从当前检索到的可引用资料中确认这个问题。"
+
+
+def _log_failure(event: str, exc: Exception, *, target: str = "", secret: str = "") -> None:
+    """记录脱敏后的异常因果链与抛出位置。"""
+    config: AnswererConfig | None = getattr(app.state, "answer_config", None)
+    secrets = (secret, os.getenv("QDRANT_API_KEY", "").strip(),
+               os.getenv("QY_RAG_PG_PASSWORD", ""), config.api_key or "" if config else "")
+    chain: list[str] = []
+    current: BaseException | None = exc
+    while current is not None and len(chain) < 8:
+        frame = extract_tb(current.__traceback__)[-1:]
+        location = f"{Path(frame[0].filename).name}:{frame[0].lineno}:{frame[0].name}" if frame else ""
+        detail = str(current) if not isinstance(current, ValidationError) else "schema validation failed"
+        chain.append(f"{type(current).__name__} [{location}]: {redact_error_detail(detail, *secrets)}")
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    logger.warning("%s model_id=%s target=%s exception_chain=%s", event,
+                   getattr(app.state, "answer_model_id", None),
+                   redact_error_detail(target, *secrets), " <- ".join(chain))
 
 
 def _preload_retrieval_models() -> None:
@@ -85,7 +109,7 @@ def _preload_retrieval_models() -> None:
             sparse_embedding.embed_query("warmup")
         logger.info("retrieval_models_preloaded device=%s", device)
     except Exception as exc:
-        logger.warning("retrieval_models_preload_failed error_type=%s", type(exc).__name__)
+        _log_failure("retrieval_models_preload_failed", exc)
 
 
 @asynccontextmanager
@@ -107,11 +131,12 @@ async def lifespan(application: FastAPI):
                 model_id = config.model_id
                 logger.info("answer_generation_configured model_id=%s", model_id)
         except AnswererConfigurationError as exc:
-            logger.error("answer_generation_unavailable error_type=%s", type(exc).__name__)
+            _log_failure("answer_generation_unavailable", exc)
         application.state.answer_graph = answer_graph
         application.state.answerer = answerer
         application.state.answer_client = client
         application.state.answer_model_id = model_id
+        application.state.answer_config = answerer.config if answerer is not None else None
         _preload_retrieval_models()
         yield
     finally:
@@ -121,6 +146,7 @@ async def lifespan(application: FastAPI):
         application.state.answerer = None
         application.state.answer_client = None
         application.state.answer_model_id = None
+        application.state.answer_config = None
 
 
 app = FastAPI(title="qy_rag", version="0.17.62", lifespan=lifespan)
@@ -136,7 +162,20 @@ app.mount("/web", StaticFiles(directory=WEB_DIR), name="web")
 app.state.answer_graph = None
 app.state.answer_client = None
 app.state.answer_model_id = None
+app.state.answer_config = None
 
+
+
+def _qdrant_configuration() -> tuple[str, str, str | None]:
+    """读取检索和就绪探针共同使用的集合、服务地址及凭据。"""
+    return (os.getenv("QDRANT_COLLECTION", "qy_rag_chunks_v1"),
+            os.getenv("QDRANT_URL", "http://localhost:6333"),
+            os.getenv("QDRANT_API_KEY", "").strip() or None)
+
+
+def get_database_url() -> str | None:
+    """读取在线检索和就绪探针使用的数据库连接配置。"""
+    return database_config.get_database_url()
 
 
 def _retrieval_configuration() -> tuple[str, str, str, str, str, str, str | None]:
@@ -145,14 +184,15 @@ def _retrieval_configuration() -> tuple[str, str, str, str, str, str, str | None
 
     data_dir = Path(os.getenv("DATA_DIR", "data")).expanduser().resolve()
     embedding_path = Path(os.getenv("EMBEDDING_MODEL_PATH", "models/bge-m3")).expanduser().resolve()
+    collection, url, api_key = _qdrant_configuration()
     return (
         data_dir.as_posix(),
         embedding_path.as_posix(),
         BgeM3Embedder.config_version(embedding_path),
-        os.getenv("QDRANT_COLLECTION", "qy_rag_chunks_v1"),
-        os.getenv("QDRANT_URL", "http://localhost:6333"),
+        collection,
+        url,
         os.getenv("EMBEDDING_DEVICE", "cpu"),
-        os.getenv("QDRANT_API_KEY", "").strip() or None,
+        api_key,
     )
 
 
@@ -230,7 +270,7 @@ def _active_release_snapshot() -> tuple[tuple[str, str | tuple[str, str | None]]
 
     data_dir = Path(os.getenv("DATA_DIR", "data"))
     database_url = get_database_url()
-    collection = os.getenv("QDRANT_COLLECTION", "qy_rag_chunks_v1")
+    collection, _, _ = _qdrant_configuration()
     releases = load_active_index_scopes(
         data_dir,
         database_url=database_url,
@@ -239,71 +279,67 @@ def _active_release_snapshot() -> tuple[tuple[str, str | tuple[str, str | None]]
     return tuple(sorted(releases.items()))
 
 
-def _answer_timeout_seconds() -> float:
-    """Resolve configured answer model timeout in seconds, falling back to 60s."""
-    raw = os.getenv("QY_RAG_ANSWER_TIMEOUT_SECONDS", "").strip()
-    if not raw:
-        return 60.0
-    try:
-        parsed = float(raw)
-    except ValueError:
-        return 60.0
-    if not math.isfinite(parsed) or parsed <= 0:
-        return 60.0
-    return parsed
-
-
 @app.get("/health")
 def health():
     """Report process health and whether the answer backend is configured."""
-    from qy_rag.agent.answerer import REWRITE_TIMEOUT_SECONDS
-
-    answer_graph = getattr(app.state, "answer_graph", None)
-    answer_timeout_seconds = _answer_timeout_seconds()
-    rewrite_timeout_seconds = round(min(answer_timeout_seconds, REWRITE_TIMEOUT_SECONDS), 2)
+    config: AnswererConfig | None = app.state.answer_config
+    answer_timeout = config.timeout_seconds if config is not None else None
+    rewrite_timeout = min(answer_timeout, REWRITE_TIMEOUT_SECONDS) if answer_timeout is not None else None
+    client_timeout = None
+    if answer_timeout is not None and rewrite_timeout is not None:
+        client_timeout = MAX_ANSWER_FORMAT_ATTEMPTS * answer_timeout + rewrite_timeout + 15.0
     return {
         "status": "ok",
         "project": "qy_rag",
         "stage": "evidence_api_v1",
-        "generation_configured": callable(getattr(answer_graph, "invoke", None)),
-        "answer_timeout_seconds": answer_timeout_seconds,
-        "rewrite_timeout_seconds": rewrite_timeout_seconds,
-        "client_timeout_seconds": round(answer_timeout_seconds + rewrite_timeout_seconds + 15.0, 2),
+        "generation_configured": config is not None,
+        "answer_timeout_seconds": answer_timeout,
+        "rewrite_timeout_seconds": rewrite_timeout,
+        "client_timeout_seconds": round(client_timeout, 2) if client_timeout is not None else None,
     }
 
 
 def _check_postgres_ready() -> str:
     """探测 PostgreSQL 配置、驱动与连通性；任意异常或未配置均返回 error。"""
+    target = ""
+    password = ""
     try:
-        from qy_rag.storage.database_config import get_database_url
         import psycopg
+        from psycopg.conninfo import conninfo_to_dict
 
         database_url = get_database_url()
         if not database_url:
             return "error"
-        with psycopg.connect(database_url, connect_timeout=3) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-                cur.fetchone()
+        options = conninfo_to_dict(database_url)
+        configured_password = options.get("password")
+        password = configured_password if isinstance(configured_password, str) else ""
+        target = database_config.database_target(database_url)
+        with psycopg.connect(database_url, connect_timeout=3) as conn, conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
         return "ok"
-    except Exception:
+    except Exception as exc:
+        _log_failure("postgres_readiness_failed", exc, target=target, secret=password)
         return "error"
 
 
 def _check_qdrant_ready() -> str:
     """探测 Qdrant 目标集合是否可达。"""
-    url = os.getenv("QDRANT_URL", "http://127.0.0.1:6333")
-    collection = os.getenv("QDRANT_COLLECTION", "qy_rag_chunks_v1")
-    api_key = os.getenv("QDRANT_API_KEY") or None
+    collection, url, api_key = _qdrant_configuration()
     try:
         from qdrant_client import QdrantClient
+
+        from qy_rag.retrieval.qdrant_store import validate_qdrant_endpoint
+
+        validate_qdrant_endpoint(url, api_key=api_key)
         client = QdrantClient(url=url, api_key=api_key, timeout=3)
         try:
             client.get_collection(collection)
         finally:
             client.close()
         return "ok"
-    except Exception:
+    except Exception as exc:
+        _log_failure("qdrant_readiness_failed", exc, target=f"{url} collection={collection}")
         return "error"
 
 
@@ -338,7 +374,7 @@ def _asset_url(reference: str) -> str:
 def _retrieve_evidence(req: EvidenceRequest) -> EvidenceBundle:
     """在共享集合锁内读取新鲜发布快照并完成证据组装。"""
     data_dir = Path(os.getenv("DATA_DIR", "data"))
-    collection = os.getenv("QDRANT_COLLECTION", "qy_rag_chunks_v1")
+    collection, _, _ = _qdrant_configuration()
     with index_access(data_dir, collection, get_database_url()):
         return _assemble_evidence(req, _active_release_snapshot())
 
@@ -433,17 +469,16 @@ def _require_answer_graph():
 def _generate_answer(question: str, evidence: EvidenceBundle) -> AnswerDraft:
     """Run the configured answer graph and validate its structured output."""
     answer_graph = _require_answer_graph()
-    model_id = getattr(app.state, "answer_model_id", None)
     try:
         result = answer_graph.invoke({"question": question, "evidence": evidence})
     except (AnswerFormatError, ValidationError) as exc:
-        logger.warning("answer_generation_failed model_id=%s error_type=%s", model_id, type(exc).__name__)
+        _log_failure("answer_generation_failed", exc)
         raise _bad_gateway("invalid_answer_response", "The answer backend returned an invalid response") from exc
     except AnswerBackendError as exc:
-        logger.warning("answer_generation_failed model_id=%s error_type=%s", model_id, type(exc).__name__)
+        _log_failure("answer_generation_failed", exc)
         raise _answer_backend_http_error(exc) from exc
     except Exception as exc:
-        logger.warning("answer_generation_failed model_id=%s error_type=%s", model_id, type(exc).__name__)
+        _log_failure("answer_generation_failed", exc)
         raise HTTPException(
             status_code=503,
             detail={"error": "generation_failed", "message": "The answer generation backend failed"},
@@ -451,6 +486,7 @@ def _generate_answer(question: str, evidence: EvidenceBundle) -> AnswerDraft:
     try:
         return AnswerDraft.model_validate(result["answer"])
     except (KeyError, TypeError, ValueError) as exc:
+        _log_failure("answer_generation_failed", exc)
         raise _bad_gateway("invalid_answer_response", "The answer backend returned an invalid response") from exc
 
 
@@ -458,7 +494,7 @@ def _answer_backend_http_error(exc: AnswerBackendError) -> HTTPException:
     """Map safe upstream status metadata to an actionable API error."""
     status_code = exc.upstream_status_code
     http_status, error, message = _BACKEND_HTTP_ERROR_MAP.get(
-        status_code, (503, "generation_failed", "The answer generation backend failed."),
+        status_code or 0, (503, "generation_failed", "The answer generation backend failed."),
     )
     detail: dict[str, str | int] = {"error": error, "message": message}
     if status_code is not None:
@@ -474,19 +510,19 @@ def _resolve_effective_question(
     """当存在多轮历史时调用问题改写，返回 (用于检索的问题, 展示用改写文本, 改写Token消耗)。"""
     if not req.history:
         return req.question, None, None
-    answerer = getattr(app.state, "answerer", None)
-    rewrite_fn = getattr(answerer, "rewrite_question", None)
-    if not callable(rewrite_fn):
-        return req.question, None, None
     try:
-        rewritten, usage = rewrite_fn(req.question, req.history)
+        rewritten, usage = app.state.answerer.rewrite_question(req.question, req.history)
     except AnswerBackendError as exc:
+        _log_failure("query_rewrite_failed", exc)
         raise _answer_backend_http_error(exc) from exc
     except AnswerFormatError as exc:
+        _log_failure("query_rewrite_failed", exc)
         raise _bad_gateway("invalid_answer_response", "The answer backend returned an invalid response") from exc
-    cleaned = (rewritten or "").strip() or req.question
-    display_rewritten = cleaned if cleaned != req.question else None
-    return cleaned, display_rewritten, usage
+    except Exception as exc:
+        raise _internal_answer_error(exc) from exc
+    display_rewritten = rewritten if rewritten != req.question else None
+    return rewritten, display_rewritten, usage
+
 
 
 def _build_answer_response(
@@ -562,7 +598,7 @@ def search(req: EvidenceRequest):
     try:
         return _retrieve_evidence(req)
     except Exception as exc:
-        logger.warning("search_retrieval_failed error_type=%s", type(exc).__name__)
+        _log_failure("search_retrieval_failed", exc)
         raise _retrieval_unavailable() from exc
 
 
@@ -574,28 +610,23 @@ def search_endpoint(req: EvidenceRequest):
     return _public_search_response(search(req))
 
 
-@app.post("/answer", response_model=AnswerResponse, response_model_exclude_none=True,
-          responses={502: {"model": ApiErrorEnvelope}, 503: {"model": ApiErrorEnvelope},
-                     504: {"model": ApiErrorEnvelope}, 500: {"model": ApiErrorEnvelope}})
-def answer(req: AnswerRequest):
-    """Generate a cited answer using the same evidence returned by ``/search``."""
-    _require_answer_graph()
-    effective_question, rewritten_question, rewrite_usage = _resolve_effective_question(req)
-    retrieval_req = (
-        EvidenceRequest(question=effective_question, top_k=req.top_k)
-        if effective_question != req.question
-        else req
-    )
+def _internal_answer_error(exc: Exception) -> HTTPException:
+    """记录异常并保留公开问答错误契约。"""
+    _log_failure("answer_request_failed", exc)
+    return HTTPException(status_code=500, detail={
+        "error": "internal_error",
+        "message": "The answer response could not be prepared",
+    })
+
+
+def _retrieve_answer_evidence(req: AnswerRequest, question: str) -> EvidenceBundle:
+    """按有效问题检索，统一两个问答入口的错误和耗时记录。"""
+    retrieval_req = EvidenceRequest(question=question, top_k=req.top_k) if question != req.question else req
     started_at = perf_counter()
     try:
         evidence = _retrieve_evidence(retrieval_req)
     except Exception as exc:
-        logger.warning(
-            "answer_retrieval_complete model_id=%s elapsed_ms=%d result=error error_type=%s",
-            getattr(app.state, "answer_model_id", None),
-            round((perf_counter() - started_at) * 1000),
-            type(exc).__name__,
-        )
+        _log_failure("answer_retrieval_failed", exc)
         raise _retrieval_unavailable() from exc
     logger.info(
         "answer_retrieval_complete model_id=%s elapsed_ms=%d result=success evidence_windows=%d",
@@ -603,161 +634,72 @@ def answer(req: AnswerRequest):
         round((perf_counter() - started_at) * 1000),
         len(evidence.evidence_windows),
     )
+    return evidence
+
+
+def _complete_answer(question: str, evidence: EvidenceBundle, rewritten_question: str | None,
+                     rewrite_usage: TokenUsage | None) -> AnswerResponse:
+    """使用同一生成及引用校验路径，统一准备回答时的异常边界。"""
     try:
-        if rewritten_question is None and rewrite_usage is None:
-            return _answer_response(effective_question, evidence)
-        return _answer_response(
-            effective_question,
-            evidence,
-            rewritten_question=rewritten_question,
-            rewrite_usage=rewrite_usage,
-        )
-    except HTTPException as exc:
-        error_type = exc.detail.get("error", "HTTPException") if isinstance(exc.detail, dict) else "HTTPException"
-        logger.warning(
-            "answer_request_complete model_id=%s result=error error_type=%s",
-            getattr(app.state, "answer_model_id", None), error_type,
-        )
+        return _answer_response(question, evidence, rewritten_question=rewritten_question,
+                                rewrite_usage=rewrite_usage)
+    except HTTPException:
         raise
     except Exception as exc:
-        logger.warning(
-            "answer_request_complete model_id=%s result=error error_type=%s",
-            getattr(app.state, "answer_model_id", None), type(exc).__name__,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": "internal_error",
-                "message": "The answer response could not be prepared",
-            },
-        ) from exc
+        raise _internal_answer_error(exc) from exc
 
 
-def _stream_answer_events(req: AnswerRequest):
-    """Yield staged retrieval/generation progress events and the final answer payload."""
-    from qy_rag.agent.graph import prepare_answer
+@app.post("/answer", response_model=AnswerResponse, response_model_exclude_none=True,
+          responses={502: {"model": ApiErrorEnvelope}, 503: {"model": ApiErrorEnvelope},
+                     504: {"model": ApiErrorEnvelope}, 500: {"model": ApiErrorEnvelope}})
+def answer(req: AnswerRequest) -> AnswerResponse:
+    """生成经过引用校验的结构化答案。"""
+    _require_answer_graph()
+    question, rewritten, usage = _resolve_effective_question(req)
+    return _complete_answer(question, _retrieve_answer_evidence(req, question), rewritten, usage)
 
-    model_id = getattr(app.state, "answer_model_id", None)
-    effective_question = req.question
-    rewritten_question: str | None = None
-    rewrite_usage: TokenUsage | None = None
-    if req.history:
-        yield _format_sse("progress", {"step": "rewrite_start", "message": "正在结合上下文理解问题…"})
-        rewrite_started = perf_counter()
-        try:
-            effective_question, rewritten_question, rewrite_usage = _resolve_effective_question(req)
-        except HTTPException as exc:
-            error_payload = _error_payload_from_http(exc)
-            yield _format_sse("error", error_payload)
-            return
+
+def _stream_answer_events(req: AnswerRequest) -> Iterator[str]:
+    """推送阶段进度，随后推送经过完整校验的结果或错误。"""
+    try:
+        if req.history:
+            yield _format_sse("progress", {"step": "rewrite_start", "message": "正在结合上下文理解问题…"})
+        started_at = perf_counter()
+        question, rewritten, usage = _resolve_effective_question(req)
+        if req.history:
+            yield _format_sse("progress", {
+                "step": "rewrite_done",
+                "elapsed_ms": round((perf_counter() - started_at) * 1000),
+                "rewritten_question": rewritten,
+            })
+
+        yield _format_sse("progress", {"step": "retrieve_start", "message": "正在检索相关手册与图纸…"})
+        started_at = perf_counter()
+        evidence = _retrieve_answer_evidence(req, question)
         yield _format_sse("progress", {
-            "step": "rewrite_done",
-            "elapsed_ms": round((perf_counter() - rewrite_started) * 1000),
-            "rewritten_question": rewritten_question,
+            "step": "retrieve_done",
+            "hit_count": len(evidence.evidence_windows),
+            "elapsed_ms": round((perf_counter() - started_at) * 1000),
+            "sources": [item.model_dump(exclude_none=True) for item in _readable_citations(evidence.citations)],
         })
 
-    retrieval_req = (
-        EvidenceRequest(question=effective_question, top_k=req.top_k)
-        if effective_question != req.question
-        else req
-    )
-    yield _format_sse("progress", {"step": "retrieve_start", "message": "正在检索相关手册与图纸…"})
-    retrieval_started = perf_counter()
-    try:
-        evidence = _retrieve_evidence(retrieval_req)
-    except Exception as exc:
-        logger.warning(
-            "answer_retrieval_complete model_id=%s elapsed_ms=%d result=error error_type=%s",
-            model_id,
-            round((perf_counter() - retrieval_started) * 1000),
-            type(exc).__name__,
-        )
-        yield _format_sse("error", {
-            "status": 503,
-            "error": "evidence_unavailable",
-            "message": "The retrieval backend is unavailable",
-        })
-        return
-
-    retrieval_elapsed_ms = round((perf_counter() - retrieval_started) * 1000)
-    logger.info(
-        "answer_retrieval_complete model_id=%s elapsed_ms=%d result=success evidence_windows=%d",
-        model_id,
-        retrieval_elapsed_ms,
-        len(evidence.evidence_windows),
-    )
-    readable_hits = _readable_citations(evidence.citations)
-    yield _format_sse("progress", {
-        "step": "retrieve_done",
-        "hit_count": len(evidence.evidence_windows),
-        "elapsed_ms": retrieval_elapsed_ms,
-        "sources": [item.model_dump(exclude_none=True) for item in readable_hits],
-    })
-
-    draft = prepare_answer(effective_question, evidence)
-    if draft is not None:
-        response = _build_answer_response(
-            draft,
-            evidence,
-            question=effective_question,
-            rewritten_question=rewritten_question,
-            rewrite_usage=rewrite_usage,
-        )
-        yield _format_sse("result", response.model_dump(exclude_none=True))
-        return
-
-    yield _format_sse("progress", {"step": "generate_start", "message": "正在结合证据生成回答…"})
-    generation_started = perf_counter()
-    try:
-        answerer = app.state.answerer
-        draft = None
-        try:
-            for kind, item in answerer.generate_stream(effective_question, evidence):
-                if kind == "delta":
-                    yield _format_sse("delta", {"delta": item})
-                elif kind == "draft":
-                    draft = item
-        except (AnswerFormatError, ValidationError) as exc:
-            logger.warning("answer_generation_failed model_id=%s error_type=%s", model_id, type(exc).__name__)
-            raise _bad_gateway("invalid_answer_response", "The answer backend returned an invalid response") from exc
-        except AnswerBackendError as exc:
-            logger.warning("answer_generation_failed model_id=%s error_type=%s", model_id, type(exc).__name__)
-            raise _answer_backend_http_error(exc) from exc
-        if draft is None:
-            raise _bad_gateway("invalid_answer_response", "The answer backend returned an invalid response")
-        response = _build_answer_response(
-            draft,
-            evidence,
-            question=effective_question,
-            rewritten_question=rewritten_question,
-            rewrite_usage=rewrite_usage,
-        )
+        generates = bool(usable_answer_citation_numbers(evidence))
+        if generates:
+            yield _format_sse("progress", {"step": "generate_start", "message": "正在结合证据生成回答…"})
+        started_at = perf_counter()
+        response = _complete_answer(question, evidence, rewritten, usage)
+        result_frame = _format_sse("result", response.model_dump(exclude_none=True))
+        if generates:
+            yield _format_sse("progress", {
+                "step": "generate_done",
+                "elapsed_ms": round((perf_counter() - started_at) * 1000),
+                "message": "回答生成完成",
+            })
+        yield result_frame
     except HTTPException as exc:
-        error_payload = _error_payload_from_http(exc)
-        logger.warning(
-            "answer_request_complete model_id=%s result=error error_type=%s",
-            model_id, error_payload["error"],
-        )
-        yield _format_sse("error", error_payload)
-        return
+        yield _format_sse("error", _error_payload_from_http(exc))
     except Exception as exc:
-        logger.warning(
-            "answer_request_complete model_id=%s result=error error_type=%s",
-            model_id, type(exc).__name__,
-        )
-        yield _format_sse("error", {
-            "status": 500,
-            "error": "internal_error",
-            "message": "The answer response could not be prepared",
-        })
-        return
-
-    yield _format_sse("progress", {
-        "step": "generate_done",
-        "elapsed_ms": round((perf_counter() - generation_started) * 1000),
-        "message": "回答生成完成",
-    })
-    yield _format_sse("result", response.model_dump(exclude_none=True))
+        yield _format_sse("error", _error_payload_from_http(_internal_answer_error(exc)))
 
 
 @app.post("/answer/stream",

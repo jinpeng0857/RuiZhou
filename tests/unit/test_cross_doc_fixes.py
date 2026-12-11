@@ -6,7 +6,7 @@ from typing import Any
 
 from qy_rag.agent.answerer import ANSWER_SYSTEM_PROMPT
 from qy_rag.api.presenters import _readable_citations
-from qy_rag.retrieval.retriever import _Candidate, _ensure_visual_doc_coverage
+from qy_rag.retrieval.retriever import _Candidate, _ensure_visual_doc_coverage, _is_visual_candidate
 from qy_rag.schemas.api import EvidenceCitation
 
 
@@ -19,17 +19,27 @@ class _StubDoc:
 def _cand(doc_id: str, score: float, *, has_img: bool = False, name: str = "") -> _Candidate:
     meta: dict[str, Any] = {"doc_id": doc_id, "source_pdf_name": name}
     if has_img:
-        meta["asset_ref"] = [f"assets/{doc_id}/p1.png"]
+        meta["source_unit_ids"] = [f"{doc_id}-unit"]
+        meta["image_bindings"] = [{
+            "source_unit_ids": meta["source_unit_ids"],
+            "asset_ref": f"assets/{doc_id}/p1.png",
+            "page_no": 1,
+            "relation_type": "parser",
+        }]
     return _Candidate(_StubDoc(page_content=doc_id, metadata=meta), score)
 
 
 def test_ensure_visual_doc_coverage_rescues_diagram_when_work_orders_fill_slots():
     wiki_top = [_cand(f"wiki_{i}", 0.9 - i * 0.05, name=f"wiki_{i}.md") for i in range(4)]
     diagrams = [
+        _cand("named_only", 0.40, name="说明-爆炸图.pdf"),
         _cand("diag_1", 0.30, has_img=True, name="2516E平台爆炸图.pdf"),
         _cand("diag_2", 0.20, has_img=True, name="1622SM平台爆炸图.pdf"),
         _cand("diag_low", 0.01, has_img=True, name="low.pdf"),
     ]
+    wrong_source = _cand("wrong_source", 0.35, has_img=True)
+    wrong_source.document.metadata["source_unit_ids"] = ["another-unit"]
+    diagrams.insert(1, wrong_source)
     reranked = wiki_top + diagrams
     selected = list(wiki_top)
 
@@ -44,7 +54,10 @@ def test_ensure_visual_doc_coverage_rescues_diagram_when_work_orders_fill_slots(
     assert len(result) == 4
     assert ids[0] == "wiki_0"  # top-1 工单受保护
     assert "diag_1" in ids and "diag_2" in ids
-    assert "diag_low" not in ids
+    assert not {"named_only", "wrong_source", "diag_low"}.intersection(ids)
+    assert not _is_visual_candidate(diagrams[0])
+    assert not _is_visual_candidate(wrong_source)
+    assert _is_visual_candidate(diagrams[2])
 
 
 def test_ensure_visual_doc_coverage_noop_for_non_visual_query():

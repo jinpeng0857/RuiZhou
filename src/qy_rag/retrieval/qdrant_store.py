@@ -7,13 +7,19 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
+from http import HTTPStatus
 import ipaddress
 from importlib.metadata import PackageNotFoundError, version as package_version
 import json
+import logging
+import os
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
+
+import httpx
+from pydantic import ValidationError
 
 from qy_rag.embedding.bge_m3 import BgeM3Embedder
 from qy_rag.embedding.text_input import embedding_text_for
@@ -21,6 +27,74 @@ from qy_rag.retrieval.active_releases import release_id_for_metadata
 
 
 _SPARSE_VECTOR_NAME = "langchain-sparse"
+logger = logging.getLogger(__name__)
+
+
+def _invalid_input_indices(exc: Exception, field: str, size: int) -> set[int]:
+    """只识别验证错误中明确指向批次成员的下标。"""
+    errors: object
+    if isinstance(exc, ValidationError):
+        errors = exc.errors(include_input=False, include_context=False, include_url=False)
+    elif isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 422:
+        try:
+            response = exc.response.json()
+        except ValueError:
+            return set()
+        errors = response.get("detail") if isinstance(response, dict) else None
+    else:
+        return set()
+    if not isinstance(errors, list):
+        return set()
+    indices: set[int] = set()
+    for error in errors:
+        location = error.get("loc") if isinstance(error, dict) else None
+        if not isinstance(location, (tuple, list)):
+            return set()
+        if location and location[0] == "body":
+            location = location[1:]
+        if len(location) < 2 or location[0] != field or type(location[1]) is not int:
+            return set()
+        index = location[1]
+        if not 0 <= index < size:
+            return set()
+        indices.add(index)
+    return indices
+
+
+def _failure_reason(exc: Exception, stage: str) -> str:
+    """提取可公开记录的协议状态或本地 I/O 原因，避开响应正文和连接信息。"""
+    reason = f"{type(exc).__name__} during {stage}"
+    cause = getattr(exc, "source", exc)
+    if not isinstance(cause, Exception):
+        cause = exc
+    status = cause.response.status_code if isinstance(cause, httpx.HTTPStatusError) else getattr(cause, "status_code", None)
+    if type(status) is int and 100 <= status <= 599:
+        try:
+            return f"{reason}: HTTP {status} {HTTPStatus(status).phrase}"
+        except ValueError:
+            return f"{reason}: HTTP {status}"
+    if isinstance(cause, (TimeoutError, httpx.TimeoutException)):
+        return f"{reason}: connection or request timed out"
+    if isinstance(cause, OSError) and cause.errno:
+        return f"{reason}: {os.strerror(cause.errno)}"
+    if isinstance(cause, (ConnectionError, httpx.TransportError)):
+        return f"{reason}: connection failed"
+    if isinstance(cause, PermissionError):
+        return f"{reason}: permission denied"
+    if isinstance(cause, ValidationError):
+        return f"{reason}: input validation failed"
+    # 只提取可公开的故障短语，避免把未知异常原文中的凭据或分块内容写入日志。
+    message = str(cause).casefold()
+    if message.startswith("qdrant did not confirm "):
+        for status_label in ("acknowledged", "wait_timeout"):
+            if message.endswith(f"status={status_label!r}"):
+                return f"{reason}: Qdrant did not confirm completion ({status_label})"
+        return f"{reason}: Qdrant did not confirm completion"
+    for category in ("service unavailable", "authentication failed", "invalid model configuration",
+                     "embedding backend returned an unexpected batch size"):
+        if category in message:
+            return f"{reason}: {category}"
+    return reason
 
 
 def validate_qdrant_endpoint(url: str, *, api_key: str | None) -> None:
@@ -281,26 +355,30 @@ class QdrantChunkStore:
 
     def _encode_values(self, texts: list[str], encoder: Callable,
                        normalizer: Callable) -> list[tuple[Any | None, Exception | None]]:
-        if not texts:
-            return []
-        try:
-            values = encoder(texts)
-            if len(values) != len(texts):
-                raise ValueError("Embedding backend returned an unexpected batch size")
-            return [(normalizer(value), None) for value in values]
-        except Exception as batch_error:
-            if len(texts) == 1:
-                return [(None, batch_error)]
-            outcomes = []
-            for text in texts:
+        pending = list(enumerate(texts))
+        outcomes: dict[int, tuple[Any | None, Exception | None]] = {}
+        while pending:
+            try:
+                values = encoder([text for _, text in pending])
+                if len(values) != len(pending):
+                    raise ValueError("Embedding backend returned an unexpected batch size")
+            except Exception as exc:
+                rejected = _invalid_input_indices(exc, "texts", len(pending))
+                if not rejected:
+                    logger.warning("Embedding batch failed size=%d: %s", len(pending),
+                                   _failure_reason(exc, "embedding"))
+                    rejected = set(range(len(pending)))
+                for index in rejected:
+                    outcomes[pending[index][0]] = (None, exc)
+                pending = [item for index, item in enumerate(pending) if index not in rejected]
+                continue
+            for (index, _), value in zip(pending, values, strict=True):
                 try:
-                    values = encoder([text])
-                    if len(values) != 1:
-                        raise ValueError("Embedding backend must return one result per input")
-                    outcomes.append((normalizer(values[0]), None))
-                except Exception as exc:
-                    outcomes.append((None, exc))
-            return outcomes
+                    outcomes[index] = (normalizer(value), None)
+                except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+                    outcomes[index] = (None, exc)
+            break
+        return [outcomes[index] for index in range(len(texts))]
 
     def _encoding_reuse_cache(self, chunks: list) -> _EncodingReuseCache:
         counts: Counter[str] = Counter()
@@ -464,7 +542,7 @@ class QdrantChunkStore:
 
     def _record_failure(self, doc_id: str, chunk_id: str, stage: str, exc: Exception,
                         summary: dict[str, Any], failed_docs: set[str]) -> None:
-        safe_reason = f"{type(exc).__name__} during {stage}"
+        safe_reason = _failure_reason(exc, stage)
         if self.state_store:
             self.state_store.record_failure(
                 doc_id, chunk_id, stage, safe_reason, type(exc).__name__,
@@ -618,16 +696,21 @@ class QdrantChunkStore:
         self._complete_progress(item, total, progress_callback)
 
     def _write_points_resilient(self, points: list[Any]) -> dict[str, Exception]:
-        try:
-            self._write_points(points)
-            return {}
-        except Exception as exc:
-            if len(points) == 1:
-                return {str(points[0].id): exc}
-            middle = len(points) // 2
-            failures = self._write_points_resilient(points[:middle])
-            failures.update(self._write_points_resilient(points[middle:]))
-            return failures
+        failures: dict[str, Exception] = {}
+        while points:
+            try:
+                self._write_points(points)
+                break
+            except Exception as exc:
+                rejected = _invalid_input_indices(exc, "points", len(points))
+                if not rejected:
+                    logger.warning("Qdrant write batch failed size=%d: %s", len(points),
+                                   _failure_reason(exc, "vector_upsert"))
+                    failures.update((str(point.id), exc) for point in points)
+                    break
+                failures.update((str(points[index].id), exc) for index in rejected)
+                points = [point for index, point in enumerate(points) if index not in rejected]
+        return failures
 
     @staticmethod
     def _indexed_batches(chunks: list, batch_size: int):
@@ -681,7 +764,7 @@ class QdrantChunkStore:
             try:
                 summary["deleted"] += self._reconcile(doc_id, keep_by_doc.get(doc_id, set()))
             except Exception as exc:
-                safe_reason = f"{type(exc).__name__} during vector_upsert"
+                safe_reason = _failure_reason(exc, "vector_upsert")
                 summary["failed"] += 1
                 summary["errors"].append({"doc_id": doc_id, "chunk_id": "__reconcile__",
                                           "stage": "vector_upsert", "reason": safe_reason})

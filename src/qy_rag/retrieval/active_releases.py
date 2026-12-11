@@ -38,17 +38,7 @@ def load_active_index_scopes(
         path = root / "processed" / "ingestion_state.sqlite3"
         rows = read_local_index_scopes(path, collection)
         if rows is None:
-            try:
-                legacy_rows = [(doc_id, release_id, None)
-                               for doc_id, release_id in _local_active_release_ids(root).items()]
-            except ValueError:
-                rows = read_local_index_scopes(path, collection)
-                if rows is None:
-                    raise
-            else:
-                rows = read_local_index_scopes(path, collection)
-                if rows is None:
-                    rows = legacy_rows
+            raise ValueError(f"No index publication is registered for collection {collection!r}")
     if not rows:
         raise ValueError("No published index scopes are available for retrieval filtering")
     return {doc_id: (release_id, generation) for doc_id, release_id, generation in rows}
@@ -70,32 +60,10 @@ def release_id_for_metadata(
     return declared.pop() if declared else None
 
 
-def _local_active_release_ids(data_dir: Path) -> dict[str, str]:
-    from qy_rag.ingestion.chunk_pipeline import read_published_chunk_pair
-
-    releases: dict[str, str] = {}
-    for path in sorted((data_dir / "processed").glob("*_chunks.jsonl")):
-        for chunk in read_published_chunk_pair(path).children:
-            doc_id = chunk.metadata.get("doc_id")
-            release_id = release_id_for_metadata(chunk.metadata)
-            if not isinstance(doc_id, str) or not doc_id or not release_id:
-                raise ValueError(f"Current chunk has no verifiable PDF release: {path}")
-            _record_release(releases, doc_id, release_id, path)
-    return releases
-
-
 def _is_sha256(value: object) -> bool:
     if not isinstance(value, str) or len(value) != 64:
         return False
     return all(character in "0123456789abcdefABCDEF" for character in value)
-
-
-def _record_release(
-    releases: dict[str, str], doc_id: str, release_id: str, source: Path,
-) -> None:
-    previous = releases.setdefault(doc_id, release_id)
-    if previous != release_id:
-        raise ValueError(f"Document {doc_id!r} has conflicting active PDF releases in {source}")
 
 
 def active_release_filter(scopes: list[IndexScope], *,

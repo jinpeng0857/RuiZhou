@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
 
 from PIL import Image
 
 from qy_rag.schemas.deduplication import PageEquivalenceGroup
 from qy_rag.schemas.document import DocumentRecord
+
+logger = logging.getLogger(__name__)
 
 
 def detect_duplicate_page_groups(
@@ -16,14 +19,17 @@ def detect_duplicate_page_groups(
     data_dir: str | Path,
 ) -> list[PageEquivalenceGroup]:
     """按保存页面图像的像素摘要识别同一文档内完全相同的物理页。"""
+    data_root = Path(data_dir).expanduser().resolve()
     pages_by_digest: dict[str, list[int]] = {}
     for page in document.pages:
-        image_path = _resolve_image_path(page.page_image, Path(data_dir))
-        if image_path is None:
+        if not page.page_image:
             continue
+        image_path = _resolve_image_path(page.page_image, data_root)
         try:
             pixel_sha256 = _pixel_sha256(image_path)
-        except OSError:
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            logger.warning("Page image unreadable doc_id=%s page_no=%d error_type=%s",
+                           document.doc_id, page.page_number, type(exc).__name__)
             continue
         pages_by_digest.setdefault(pixel_sha256, []).append(page.page_number)
 
@@ -45,15 +51,17 @@ def detect_duplicate_page_groups(
     return groups
 
 
-def _resolve_image_path(image_path: str, data_dir: Path) -> Path | None:
-    path = Path(image_path).expanduser()
+def _resolve_image_path(image_path: str, data_dir: Path) -> Path:
+    """按布局记录的绝对路径或数据目录基准定位页图。"""
+    path = Path(image_path.replace("\\", "/")).expanduser()
     if path.is_absolute():
-        return path if path.is_file() else None
-
-    candidates = [path, data_dir / path]
-    if path.parts and path.parts[0].casefold() == data_dir.name.casefold():
-        candidates.append(data_dir.joinpath(*path.parts[1:]))
-    return next((candidate for candidate in candidates if candidate.is_file()), None)
+        return path
+    # 页图生成器可能把相对 data_dir 前缀写入 assets/pages/<doc_id>/<file>。
+    if path.parts[-4:-2] == ("assets", "pages"):
+        prefix = path.parts[:-4]
+        if prefix and Path(*prefix) == Path(*data_dir.parts[-len(prefix):]):
+            path = Path(*path.parts[-4:])
+    return data_dir / path
 
 
 def _pixel_sha256(image_path: Path) -> str:

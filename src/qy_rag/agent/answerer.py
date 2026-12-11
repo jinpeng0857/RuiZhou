@@ -106,6 +106,7 @@ class AnswerFormatError(ValueError):
 
 
 DEFAULT_ANSWER_MAX_TOKENS = 4096
+MAX_ANSWER_FORMAT_ATTEMPTS = 2
 MAX_BACKGROUND_ITEM_CHARS = 400
 MAX_BACKGROUND_ITEMS_PER_WINDOW = 2
 MAX_IMAGE_TEXT_CHARS = 1200
@@ -132,7 +133,6 @@ class AnswererConfig:
     response_format: str
     max_tokens: int = DEFAULT_ANSWER_MAX_TOKENS
     disable_thinking: bool = False
-    stream_include_usage: bool = False
 
 
 def _env_flag(values: Mapping[str, str], name: str) -> bool:
@@ -148,7 +148,6 @@ def _build_completion_kwargs(
     timeout: float | None = None,
     use_response_format: bool = False,
     response_schema: dict | None = None,
-    stream: bool = False,
 ) -> dict:
     """按严格 OpenAI 最小交集组装请求参数，可选扩展项仅在显式开启时附加。"""
     kwargs: dict = {
@@ -173,19 +172,32 @@ def _build_completion_kwargs(
             }
     if config.disable_thinking:
         kwargs["extra_body"] = {"enable_thinking": False}
-    if stream:
-        kwargs["stream"] = True
-        if config.stream_include_usage:
-            kwargs["stream_options"] = {"include_usage": True}
     if config.api_key is None:
         kwargs["extra_headers"] = {"Authorization": Omit()}
     return kwargs
 
 
 _SECRET_TOKEN_RE = re.compile(r"(?i)(Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,})")
+_URL_CREDENTIALS_RE = re.compile(r"(://)[^\s/@]+@")
+_SECRET_FIELD_RE = re.compile(
+    r"""(?i)(["']?\b(?:password|api[-_]?key|token|authorization)\b["']?\s*[:=]\s*)"""
+    r"""(?:"[^"]*"|'(?:\\.|[^'])*'|[^\s,;&}]+)"""
+)
+_LOG_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
-def _safe_upstream_detail(exc: OpenAIError, *, limit: int = 500) -> str:
+def redact_error_detail(detail: str, *secrets: str, limit: int = 500) -> str:
+    """清除日志中的已知凭据、认证头、连接串凭据与控制字符。"""
+    for secret in sorted(filter(None, secrets), key=len, reverse=True):
+        detail = detail.replace(secret, "[REDACTED]")
+    detail = _SECRET_TOKEN_RE.sub("[REDACTED]", detail)
+    detail = _URL_CREDENTIALS_RE.sub(r"\1[REDACTED]@", detail)
+    detail = _SECRET_FIELD_RE.sub(r"\1[REDACTED]", detail)
+    single_line = " ".join(_LOG_CONTROL_RE.sub(" ", detail).split())
+    return single_line[:limit].encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def _safe_upstream_detail(exc: OpenAIError, api_key: str | None) -> str:
     """提取上游 OpenAIError 的可读错误详情并脱敏截断。"""
     body = getattr(exc, "body", None)
     if isinstance(body, (dict, list)):
@@ -194,8 +206,7 @@ def _safe_upstream_detail(exc: OpenAIError, *, limit: int = 500) -> str:
         raw = body
     else:
         raw = str(getattr(exc, "message", None) or exc)
-    cleaned = " ".join(_SECRET_TOKEN_RE.sub("[REDACTED]", raw).split())
-    return cleaned[:limit]
+    return redact_error_detail(raw, api_key or "")
 
 
 def load_answerer_config(environment: Mapping[str, str] | None = None) -> AnswererConfig | None:
@@ -251,7 +262,7 @@ def load_answerer_config(environment: Mapping[str, str] | None = None) -> Answer
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise AnswererConfigurationError("QY_RAG_ANSWER_TIMEOUT_SECONDS must be positive")
 
-    response_format = values.get("QY_RAG_ANSWER_RESPONSE_FORMAT", "json_object").strip().lower()
+    response_format = values.get("QY_RAG_ANSWER_RESPONSE_FORMAT", "prompt").strip().lower()
     if response_format not in {"prompt", "json_object", "json_schema"}:
         raise AnswererConfigurationError(
             "QY_RAG_ANSWER_RESPONSE_FORMAT must be prompt, json_object, or json_schema"
@@ -275,7 +286,6 @@ def load_answerer_config(environment: Mapping[str, str] | None = None) -> Answer
         response_format=response_format,
         max_tokens=max_tokens,
         disable_thinking=_env_flag(values, "QY_RAG_ANSWER_DISABLE_THINKING"),
-        stream_include_usage=_env_flag(values, "QY_RAG_ANSWER_STREAM_INCLUDE_USAGE"),
     )
 
 
@@ -336,23 +346,31 @@ class OpenAICompatibleAnswerer:
         )
         response = self._call_completion(request_kwargs, started_at)
         usage = _extract_token_usage(response)
-        rewritten = ""
         try:
-            content = response.choices[0].message.content
-            if isinstance(content, str):
-                rewritten = re.sub(
-                    r"^\s*<think>.*?</think>\s*", "", content, flags=re.DOTALL | re.IGNORECASE
-                ).strip()
-        except (AttributeError, IndexError, TypeError):
-            rewritten = ""
-        final_question = rewritten or question
+            choice = response.choices[0]
+            content = choice.message.content
+            if getattr(choice, "finish_reason", None) not in (None, "stop"):
+                raise AnswerFormatError("The model did not complete the query rewrite")
+        except (AttributeError, IndexError, TypeError) as exc:
+            raise AnswerFormatError("The model returned an invalid query rewrite") from exc
+        if not isinstance(content, str):
+            raise AnswerFormatError("The model returned a non-text query rewrite")
+        rewritten = re.sub(
+            r"^\s*<think>.*?</think>\s*", "", content, flags=re.DOTALL | re.IGNORECASE
+        ).strip()
+        if not rewritten or rewritten.lower().startswith("<think>"):
+            raise AnswerFormatError("The model returned no usable query rewrite")
+        try:
+            rewritten.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise AnswerFormatError("The model returned invalid Unicode in the query rewrite") from exc
         logger.info(
             "query_rewrite_complete model_id=%s elapsed_ms=%d changed=%s",
             self.config.model_id,
             round((time.perf_counter() - started_at) * 1000),
-            final_question != question,
+            rewritten != question,
         )
-        return final_question, usage
+        return rewritten, usage
 
     def _generate_with_format_retry(
         self,
@@ -362,7 +380,7 @@ class OpenAICompatibleAnswerer:
         """Call chat completions and retry once with field-level schema feedback on AnswerFormatError."""
         current_kwargs = request_kwargs
         total_usage: TokenUsage | None = None
-        for attempt in range(2):
+        for attempt in range(MAX_ANSWER_FORMAT_ATTEMPTS):
             response = self._call_completion(current_kwargs, started_at)
             total_usage = combine_token_usage(total_usage, _extract_token_usage(response))
             try:
@@ -418,7 +436,7 @@ class OpenAICompatibleAnswerer:
                 started_at,
                 type(exc).__name__,
                 status_code,
-                upstream_detail=_safe_upstream_detail(exc),
+                upstream_detail=_safe_upstream_detail(exc, self.config.api_key),
             )
             raise AnswerBackendError(
                 "The answer model request failed",
@@ -426,7 +444,7 @@ class OpenAICompatibleAnswerer:
                 upstream_error_type=type(exc).__name__,
             ) from exc
 
-    def _request_kwargs(self, question: str, evidence: EvidenceBundle, *, stream: bool = False) -> dict:
+    def _request_kwargs(self, question: str, evidence: EvidenceBundle) -> dict:
         user_payload = {
             "question": question,
             "evidence": self._evidence_payload(question, evidence),
@@ -442,7 +460,6 @@ class OpenAICompatibleAnswerer:
             max_tokens=self.config.max_tokens,
             use_response_format=True,
             response_schema=self.answer_schema(),
-            stream=stream,
         )
 
     def _evidence_payload(self, question: str, evidence: EvidenceBundle) -> dict:
@@ -586,63 +603,12 @@ class OpenAICompatibleAnswerer:
         content = _unwrap_json_fence(content)
         model_output = json.loads(content, strict=False)
         if not isinstance(model_output, dict):
-            raise ValueError("model output must be a JSON object")
+            raise TypeError("model output must be a JSON object")
         draft = AnswerDraft.model_validate(model_output, strict=True)
+        draft.answer.encode("utf-8")
         # The API checks all markers in the original text against the evidence.
         draft.citation_numbers = extract_citation_numbers(draft.answer)
         return draft
-
-    def generate_stream(self, question: str, evidence: EvidenceBundle):
-        """Stream incremental answer text deltas from the LLM, then yield the validated AnswerDraft."""
-        started_at = time.perf_counter()
-        request_kwargs = self._request_kwargs(question, evidence, stream=True)
-        chunks: list[str] = []
-        emitted = ""
-        stream_usage: TokenUsage | None = None
-        try:
-            stream = self.client.chat.completions.create(**request_kwargs)
-            for chunk in stream:
-                chunk_usage = _extract_token_usage(chunk)
-                if chunk_usage is not None:
-                    stream_usage = chunk_usage
-                delta_text = None
-                try:
-                    delta_text = chunk.choices[0].delta.content
-                except (AttributeError, IndexError, TypeError):
-                    delta_text = None
-                if not delta_text:
-                    continue
-                chunks.append(delta_text)
-                partial_answer = _extract_json_string_field_partial("".join(chunks), "answer")
-                if len(partial_answer) > len(emitted):
-                    delta = partial_answer[len(emitted):]
-                    emitted = partial_answer
-                    yield ("delta", delta)
-        except OpenAIError as exc:
-            status_code = getattr(exc, "status_code", None)
-            if (not isinstance(status_code, int) or isinstance(status_code, bool)
-                    or not 100 <= status_code <= 599):
-                status_code = None
-            self._log_failure(
-                started_at,
-                type(exc).__name__,
-                status_code,
-                upstream_detail=_safe_upstream_detail(exc),
-            )
-            raise AnswerBackendError(
-                "The answer model request failed",
-                upstream_status_code=status_code,
-                upstream_error_type=type(exc).__name__,
-            ) from exc
-
-        raw_content = "".join(chunks)
-        try:
-            draft = self._parse_raw_content(raw_content)
-        except (TypeError, ValueError, ValidationError) as exc:
-            self._log_failure(started_at, type(exc).__name__)
-            raise AnswerFormatError("The answer model returned an invalid AnswerDraft") from exc
-        draft._token_usage = stream_usage
-        yield ("draft", draft)
 
     def _log_failure(
         self,
@@ -717,48 +683,6 @@ def _unwrap_json_fence(content: str) -> str:
     stripped = re.sub(r"^\s*<think>.*?</think>\s*", "", content, flags=re.DOTALL | re.IGNORECASE).strip()
     match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", stripped, re.DOTALL | re.IGNORECASE)
     return match.group(1).strip() if match else stripped
-
-
-def _extract_json_string_field_partial(raw_text: str, field: str = "answer") -> str:
-    """Best-effort incremental extractor for a JSON string field while streaming."""
-    match = re.search(rf'"{re.escape(field)}"\s*:\s*"', raw_text)
-    if not match:
-        return ""
-    idx = match.end()
-    out: list[str] = []
-    n = len(raw_text)
-    while idx < n:
-        ch = raw_text[idx]
-        if ch == '"':
-            break
-        if ch == "\\":
-            if idx + 1 >= n:
-                break
-            nxt = raw_text[idx + 1]
-            if nxt == "n":
-                out.append("\n")
-                idx += 2
-            elif nxt == "r":
-                out.append("\r")
-                idx += 2
-            elif nxt == "t":
-                out.append("\t")
-                idx += 2
-            elif nxt in {'"', "\\", "/"}:
-                out.append(nxt)
-                idx += 2
-            elif nxt == "u" and idx + 6 <= n:
-                try:
-                    out.append(chr(int(raw_text[idx + 2:idx + 6], 16)))
-                    idx += 6
-                except ValueError:
-                    break
-            else:
-                break
-        else:
-            out.append(ch)
-            idx += 1
-    return "".join(out)
 
 
 def _project_text(

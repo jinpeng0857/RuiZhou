@@ -32,7 +32,7 @@ from qy_rag.storage.stage_cache import (
 from qy_rag.parsing.table_assembly import rebuild_tables
 from qy_rag.parsing.vlm_cad_extractor import (
     VlmConfig, apply_vlm_cad_extraction_to_record,
-    extract_cad_page_with_vlm, try_load_vlm_config,
+    extract_cad_page_with_vlm, page_has_bom, try_load_vlm_config,
 )
 
 TEXT_KINDS = {"heading", "title", "paragraph", "caption", "list_item", "code", "formula"}
@@ -49,10 +49,11 @@ _NUMBERED_ITEM = re.compile(
     r"[ \t]*(?=\S)"
 )
 _ALIGNMENT_GAP_CHARS = 40
+_CAD_LABELS = ("爆炸图", "装配图", "电路", "接线图", "原理图")
 _REVIEW_REQUIRED_REASONS = {
     "image_only_page", "table_cell_structure_missing", "table_grid_sparse",
     "table_cells_mostly_empty", "table_like_text", "potential_cross_page_table",
-    "vector_only_page", "unresolved_private_use_glyph",
+    "vector_only_page", "unresolved_private_use_glyph", "page_profile_detection_failed",
 }
 
 
@@ -538,6 +539,7 @@ class PageRouter:
                 (force_mineru, "forced_mineru"),
                 (bool(unresolved_glyphs), "unresolved_private_use_glyph"),
                 (known_complex, "known_complex"),
+                (bool(profile.detection_errors), "page_profile_detection_failed"),
                 (profile.has_text_layer and not blocks and not tables, "text_layer_without_layout_blocks"),
                 (profile.tables_detected and not tables, "geometric_table_without_parsed_table"),
             ) if cond]
@@ -558,7 +560,7 @@ class PageRouter:
                 reasons.append("table_cells_mostly_empty")
             if profile.looks_scanned and not tables:
                 reasons.append("image_only_page")
-            if not blocks and not tables and profile.vector_paths >= 20:
+            if not blocks and not tables and profile.vector_paths is not None and profile.vector_paths >= 20:
                 reasons.append("vector_only_page")
             if any(b.text.count("|") >= 3 for b in blocks) and not tables:
                 reasons.append("table_like_text")
@@ -589,6 +591,7 @@ class PageRouter:
                     ),
                     "image_area_ratio": profile.image_area_ratio,
                     "vector_paths": profile.vector_paths,
+                    "profile_detection_errors": dict(profile.detection_errors),
                     "blocks": len(blocks),
                 }))
         self._mark_cross_page_tables(decisions, profiles)
@@ -711,7 +714,7 @@ class PageRouter:
 
     def _parse_fingerprint(self, pdf: Path, source_sha256: str, *,
                            known_complex: bool, force_mineru: bool,
-                           vlm_config: Any) -> str:
+                           vlm_config: VlmConfig | None) -> str:
         config = {
             "stage_cache_version": PARSE_STAGE_CACHE_VERSION,
             "known_complex": known_complex,
@@ -719,7 +722,9 @@ class PageRouter:
             "mineru_tier": getattr(self.mineru_engine, "tier", None),
             "mineru_executable": str(getattr(self.mineru_engine, "executable", "")),
             "vlm_cad_model": vlm_config.model_id if vlm_config is not None else None,
-            "vlm_routing_version": 2 if vlm_config is not None else None,
+            "page_routing_version": 3,
+            "vlm_cad_endpoint": vlm_config.api_url if vlm_config is not None else None,
+            "vlm_cad_response_format": vlm_config.response_format if vlm_config is not None else None,
             "timeout": self.timeout,
             "check_pdf_geometry": self.check_pdf_geometry,
             "join_cross_page_tables": self.join_cross_page_tables,
@@ -800,7 +805,7 @@ class PageRouter:
                 shutil.copy2(manifest_path, workspace / "previous_manifest.json")
             self._install_parse_artifacts(candidate_layout, active, candidate_manifest, manifest_path)
             cache_outputs = self._parse_cache_output_paths(active, manifest_path)
-            if cache_outputs:
+            if cache_outputs and not any(profile.detection_errors for profile in profiles.values()):
                 save_stage_receipt(receipt_path, fingerprint, cache_outputs)
         finally:
             for candidate in (candidate_layout, candidate_manifest):
@@ -889,18 +894,24 @@ class PageRouter:
     def _should_use_vlm_for_page(
             self, pdf: Path, page_no: int,
             profile: PageProfile, record: DocumentRecord) -> bool:
-        """判定单页是否属于应由 VLM 接管的工程图纸或纯大图页。"""
-        if any(kw in pdf.name for kw in ("爆炸图", "装配图", "电路", "接线图", "原理图")):
+        """根据当前页的图形证据与 BOM 缺口选择需要补充的图纸页。"""
+        if page_has_bom(record, page_no):
+            return False
+        blocks = [b for b in record.layout_blocks if b.page_number == page_no]
+        headings = [b.text.strip().casefold() for b in blocks if b.kind in {"title", "heading", "caption"}]
+        if any(heading in {"封面", "目录", "contents", "table of contents"} for heading in headings):
+            return False
+        file_hint = any(label in pdf.name for label in _CAD_LABELS)
+        page_hint = any(label in heading for heading in headings for label in _CAD_LABELS)
+        sparse_text = max(profile.text_chars, sum(len(b.text.strip()) for b in blocks
+                                                  if b.kind in TEXT_KINDS)) < 100
+        vectors = profile.vector_paths
+        if vectors is not None and vectors >= (100 if file_hint else 200) and (sparse_text or page_hint):
             return True
-        page_tables = [t for t in record.tables if page_no in t.page_numbers]
-        if profile.vector_paths >= 200 and (not page_tables or profile.text_chars < 50):
-            return True
-        page_text_chars = sum(
-            len(b.text.strip()) for b in record.layout_blocks
-            if b.page_number == page_no and b.kind in TEXT_KINDS and b.text
-        )
-        has_picture = any(b.page_number == page_no and b.kind == "picture" for b in record.layout_blocks)
-        return not page_tables and page_text_chars < 100 and has_picture
+        image_ratio = profile.image_area_ratio
+        drawing_caption = any(label in b.text for b in blocks if b.kind == "caption" for label in _CAD_LABELS)
+        return (drawing_caption and sparse_text and any(b.kind == "picture" for b in blocks)
+                and image_ratio is not None and image_ratio >= (0.45 if file_hint else 0.65))
 
     def _supplement_cad_pages_with_vlm(
             self, pdf: Path, record: DocumentRecord,

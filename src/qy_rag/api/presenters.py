@@ -220,8 +220,12 @@ def _format_sse(event: str, payload: dict[str, Any]) -> str:
 def _error_payload_from_http(exc: HTTPException) -> dict[str, Any]:
     """Convert an HTTPException into a structured SSE error payload."""
     detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
-    return {
+    payload: dict[str, Any] = {
         "status": exc.status_code,
         "error": detail.get("error", "request_failed"),
         "message": detail.get("message", "Request failed"),
     }
+    for key in ("upstream_status_code", "upstream_error_type"):
+        if key in detail:
+            payload[key] = detail[key]
+    return payload

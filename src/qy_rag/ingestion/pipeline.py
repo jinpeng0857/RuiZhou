@@ -19,6 +19,7 @@ from qy_rag.ingestion.chunk_pipeline import (
     split_documents, write_documents_jsonl,
 )
 from qy_rag.ingestion.post_chunk_cleaning import clean_chunk_documents, validate_chunk_documents
+from qy_rag.retrieval.active_releases import release_id_for_metadata
 from qy_rag.schemas.cleaning_report import SUPPORTED_CLEANING_REPORT_SCHEMA_VERSIONS
 from qy_rag.schemas.document import DocumentRecord
 from qy_rag.schemas.image_enhancement import ImageEnhancementSettings
@@ -176,20 +177,41 @@ def _matches_published_postgres_outputs(state, doc_id: str, source_hash: str,
 
 
 def _initialize_local_publication(state: IngestionStateStore, root: Path, collection: str) -> None:
+    """校验分块对后，在同一事务中登记集合及已部署发布范围。"""
     if state.list_index_scopes(collection) is not None:
         return
-    releases = set()
-    for path in sorted((root / "processed").glob("*_chunks.jsonl")):
+    releases: list[tuple[str, str, str | None]] = []
+    processed = root / "processed"
+    candidates = {
+        entry.name.removesuffix(suffix)
+        for suffix in ("_chunks.jsonl", "_parents.jsonl", "_chunk_cache.json")
+        for entry in processed.glob(f"*{suffix}")
+    }
+    for doc_id in sorted(candidates):
+        path = processed / f"{doc_id}_chunks.jsonl"
         try:
-            documents = read_published_chunk_pair(path).children
-        except ValueError:
-            continue
-        for item in documents:
-            metadata = item.metadata
-            source_hash = metadata.get("source_pdf_sha256")
-            if source_hash and not metadata.get("index_generation"):
-                releases.add((metadata["doc_id"], source_hash, None))
-    state.ensure_index_publications(collection, sorted(releases))
+            bundle = read_published_chunk_pair(path)
+            scopes: set[tuple[str | None, str | None]] = set()
+            for item in (*bundle.parents, *bundle.children):
+                metadata = item.metadata
+                if metadata.get("doc_id") != doc_id:
+                    raise ValueError("Chunk document identity differs from the pair filename")
+                release_id = release_id_for_metadata(metadata)
+                generation = metadata.get("index_generation")
+                if generation is not None and (
+                    not isinstance(generation, str) or not generation.strip() or release_id is None
+                ):
+                    raise ValueError("Invalid chunk publication generation")
+                scopes.add((release_id, generation))
+            if len(scopes) > 1:
+                raise ValueError("Chunk pair contains inconsistent publication identities")
+        except ValueError as exc:
+            raise ValueError(f"Cannot initialize index publication from {path}: {exc}") from exc
+        if bundle.children and scopes:
+            release_id, generation = scopes.pop()
+            if release_id is not None and generation is None:
+                releases.append((doc_id, release_id, None))
+    state.ensure_index_publications(collection, releases)
 
 
 def _snapshot_legacy_assets(root: Path, doc_id: str) -> None:

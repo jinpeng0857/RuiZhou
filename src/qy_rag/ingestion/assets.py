@@ -153,47 +153,41 @@ def _enhance_image(source: Path, destination: Path,
                    settings: ImageEnhancementSettings,
                    pdf_region: tuple[Path, int, list[float]] | None = None) -> bool:
     """保存配置指纹对应的 PNG 展示副本；有效缓存可复用。"""
-    pdf_image = _render_pdf_region(*pdf_region) if pdf_region else None
-    used_pdf_region = pdf_image is not None
-    if destination.is_file() and not used_pdf_region:
+    if pdf_region is None and destination.is_file():
         try:
             with Image.open(destination) as existing:
                 existing.verify()
             return False
         except (OSError, ValueError, Image.DecompressionBombError):
             pass
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if pdf_image is None:
+    if pdf_region is None:
         with Image.open(source) as asset_image:
             if getattr(asset_image, "n_frames", 1) > 1:
                 raise ValueError("Animated images retain the original display; no static enhancement")
             asset_image.load()
             original = asset_image.copy()
     else:
-        original = pdf_image
+        original = _render_pdf_region(*pdf_region)
     enhanced = _enhance_pixels(original, settings)
     _atomic_write(destination, lambda tmp: enhanced.save(tmp, format="PNG", optimize=True))
-    return used_pdf_region
+    return pdf_region is not None
 
 
-def _render_pdf_region(pdf_path: Path, page_no: int, bbox: list[float]) -> Image.Image | None:
+def _render_pdf_region(pdf_path: Path, page_no: int, bbox: list[float]) -> Image.Image:
     """将重叠图像元素的原 PDF 区域合成到同一张展示图。"""
     if pdf_path.suffix.lower() != ".pdf":
-        return None
-    try:
-        with pymupdf.open(pdf_path) as document:
-            if page_no < 1 or page_no > document.page_count:
-                return None
-            page = document[page_no - 1]
-            clip = pymupdf.Rect(bbox) & page.rect
-            if clip.is_empty or clip.is_infinite:
-                return None
-            pixmap = page.get_pixmap(
-                matrix=pymupdf.Matrix(2, 2), clip=clip, alpha=False,
-            )
-            return Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-    except (OSError, ValueError, RuntimeError):
-        return None
+        raise ValueError("Composite image source must be a PDF")
+    with pymupdf.open(pdf_path) as document:
+        if page_no < 1 or page_no > document.page_count:
+            raise ValueError("Composite image page is outside the source PDF")
+        page = document[page_no - 1]
+        clip = pymupdf.Rect(bbox) & page.rect
+        if clip.is_empty or clip.is_infinite:
+            raise ValueError("Composite image region does not intersect the source page")
+        pixmap = page.get_pixmap(
+            matrix=pymupdf.Matrix(2, 2), clip=clip, alpha=False,
+        )
+        return Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
 
 
 def _native_figure_title(record: DocumentRecord, figure: FigureRecord) -> str | None:
@@ -392,8 +386,10 @@ def _merge_adjacent_figure_sources(
         first_source = source_by_id[first.figure_id]
         second_source = source_by_id[second.figure_id]
         bbox = _union_boxes([first.bbox, second.bbox])
-        image = _render_pdf_region(source_pdf, first.page_number, bbox)
-        if image is None:
+        try:
+            image = _render_pdf_region(source_pdf, first.page_number, bbox)
+        except (OSError, ValueError, RuntimeError) as exc:
+            first_source["enhancement_error"] = second_source["enhancement_error"] = type(exc).__name__
             continue
         pdf_sha256 = _file_sha256(source_pdf)
         signature = hashlib.sha256(
@@ -687,13 +683,11 @@ def _persist_asset_source(metadata: dict[str, Any], record: DocumentRecord,
         source = raw_source
         original = raw_ref
     pdf_region = _enhancement_pdf_region(metadata, data_root, source_base)
-    if metadata.get("_publish_pdf_region") and pdf_region:
-        composite = _persist_composite_asset_source(
+    if metadata.get("_publish_pdf_region") and pdf_region is not None:
+        return _persist_composite_asset_source(
             metadata, record, data_root, source, original, pdf_region,
             enhancement_settings,
         )
-        if composite:
-            return composite
     content_hash = _file_sha256(source)
     if metadata.get("render_method"):
         destination = source.resolve()
@@ -707,8 +701,9 @@ def _persist_asset_source(metadata: dict[str, Any], record: DocumentRecord,
             source, data_root, record.doc_id, metadata, content_hash)
     saved = dict(metadata, doc_id=record.doc_id, asset_ref=asset_ref,
                  content_sha256=content_hash)
-    _enhance_asset(destination, data_root, record.doc_id, stem, content_hash,
-                   saved, enhancement_settings, pdf_region)
+    if "enhancement_error" not in saved:
+        _enhance_asset(destination, data_root, record.doc_id, stem, content_hash,
+                       saved, enhancement_settings, pdf_region)
     return saved, source, original
 
 
@@ -720,10 +715,8 @@ def _persist_composite_asset_source(
     original: str,
     pdf_region: tuple[Path, int, list[float]],
     enhancement_settings: ImageEnhancementSettings,
-) -> tuple[dict[str, Any], Path, str] | None:
+) -> tuple[dict[str, Any], Path, str]:
     image = _render_pdf_region(*pdf_region)
-    if image is None:
-        return None
     raw_ref = metadata.get("raw_asset_ref")
     raw_source = _source_path(raw_ref, data_root, None) if raw_ref else None
     if raw_source is not None and raw_source.is_file():
@@ -772,22 +765,21 @@ def _enhance_asset(destination: Path, data_root: Path, doc_id: str, stem: str,
                    content_hash: str, saved: dict[str, Any],
                    settings: ImageEnhancementSettings,
                    pdf_region: tuple[Path, int, list[float]] | None = None) -> None:
-    relative_dir = Path("assets") / doc_id
-    fingerprint = _enhancement_fingerprint(settings, pdf_region)
-    enhanced_name = (f"{stem}_{content_hash[:12]}_v{_ENHANCEMENT_ALGORITHM_VERSION}_"
-                     f"{fingerprint}.png")
-    enhanced_ref = (relative_dir / "enhanced" / enhanced_name).as_posix()
-    saved.update(enhancement_algorithm_version=_ENHANCEMENT_ALGORITHM_VERSION,
-                 enhancement_fingerprint=fingerprint,
-                 enhancement_settings=settings.model_dump(mode="json"))
     try:
+        fingerprint = _enhancement_fingerprint(settings, pdf_region)
+        enhanced_name = (f"{stem}_{content_hash[:12]}_v{_ENHANCEMENT_ALGORITHM_VERSION}_"
+                         f"{fingerprint}.png")
+        enhanced_ref = (Path("assets") / doc_id / "enhanced" / enhanced_name).as_posix()
+        saved.update(enhancement_algorithm_version=_ENHANCEMENT_ALGORITHM_VERSION,
+                     enhancement_fingerprint=fingerprint,
+                     enhancement_settings=settings.model_dump(mode="json"))
         region_used = _enhance_image(
             destination, data_root / enhanced_ref, settings, pdf_region,
         )
         saved["enhanced_ref"] = enhanced_ref
         if region_used:
             saved["enhancement_source"] = "pdf_region"
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+    except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as exc:
         saved["enhancement_error"] = type(exc).__name__
 
 
@@ -797,12 +789,11 @@ def _enhancement_pdf_region(
     path = metadata.get("enhancement_pdf_path")
     page_no = metadata.get("page_no")
     bbox = metadata.get("enhancement_pdf_bbox")
-    if not isinstance(path, str) or not isinstance(page_no, int) or not isinstance(bbox, list):
+    if path is None and bbox is None and not metadata.get("_publish_pdf_region"):
         return None
-    resolved = _source_path(path, data_root, source_base)
-    if not resolved.is_file():
-        return None
-    return resolved, page_no, bbox
+    if not isinstance(path, str) or not path or not isinstance(page_no, int) or not isinstance(bbox, list):
+        raise ValueError("Composite image requires a source PDF, page and region")
+    return _source_path(path, data_root, source_base), page_no, bbox
 
 
 def _persist_asset_sources(sources: list[dict[str, Any]], record: DocumentRecord,
@@ -832,7 +823,7 @@ def _persist_asset_sources(sources: list[dict[str, Any]], record: DocumentRecord
         try:
             saved, source, original = _persist_asset_source(
                 metadata, record, data_root, source_base, enhancement_settings)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             bundle.failures.append(dict(metadata, doc_id=record.doc_id,
                                         error_type=type(exc).__name__,
                                         failure_reason=type(exc).__name__))
