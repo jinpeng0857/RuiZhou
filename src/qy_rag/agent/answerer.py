@@ -105,7 +105,7 @@ class AnswerFormatError(ValueError):
     """Raised when a model response cannot be validated as an AnswerDraft."""
 
 
-DEFAULT_ANSWER_MAX_TOKENS = 4096
+DEFAULT_ANSWER_MAX_TOKENS = 2048
 MAX_ANSWER_FORMAT_ATTEMPTS = 2
 MAX_BACKGROUND_ITEM_CHARS = 400
 MAX_BACKGROUND_ITEMS_PER_WINDOW = 2
@@ -132,11 +132,6 @@ class AnswererConfig:
     timeout_seconds: float
     response_format: str
     max_tokens: int = DEFAULT_ANSWER_MAX_TOKENS
-    disable_thinking: bool = False
-
-
-def _env_flag(values: Mapping[str, str], name: str) -> bool:
-    return values.get(name, "").strip().lower() in {"1", "true", "yes"}
 
 
 def _build_completion_kwargs(
@@ -149,12 +144,13 @@ def _build_completion_kwargs(
     use_response_format: bool = False,
     response_schema: dict | None = None,
 ) -> dict:
-    """按严格 OpenAI 最小交集组装请求参数，可选扩展项仅在显式开启时附加。"""
+    """组装 OpenAI 兼容请求参数：永久关闭思考模式并显式限制 max_tokens。"""
     kwargs: dict = {
         "model": config.model_id,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
+        "extra_body": {"enable_thinking": False},
     }
     if timeout is not None:
         kwargs["timeout"] = timeout
@@ -170,8 +166,6 @@ def _build_completion_kwargs(
                     "schema": response_schema,
                 },
             }
-    if config.disable_thinking:
-        kwargs["extra_body"] = {"enable_thinking": False}
     if config.api_key is None:
         kwargs["extra_headers"] = {"Authorization": Omit()}
     return kwargs
@@ -285,7 +279,6 @@ def load_answerer_config(environment: Mapping[str, str] | None = None) -> Answer
         timeout_seconds=timeout_seconds,
         response_format=response_format,
         max_tokens=max_tokens,
-        disable_thinking=_env_flag(values, "QY_RAG_ANSWER_DISABLE_THINKING"),
     )
 
 

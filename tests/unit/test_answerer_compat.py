@@ -73,7 +73,7 @@ def _base_env(**extra: str) -> dict[str, str]:
     }
 
 
-def test_default_config_uses_prompt_without_optional_parameters():
+def test_default_config_disables_thinking_and_enforces_max_tokens():
     captured: list[dict] = []
 
     def handler(**kwargs):
@@ -91,19 +91,22 @@ def test_default_config_uses_prompt_without_optional_parameters():
     config = load_answerer_config(_base_env())
     assert config is not None
     assert config.response_format == "prompt"
+    assert config.max_tokens == 2048
     answerer = OpenAICompatibleAnswerer(_MockClient(handler), config, "sys")
 
     answerer.rewrite_question("那气压呢？", [ChatHistoryTurn(role="user", content="切海绵吸不牢")])
     answerer("气压多少？", _evidence())
 
     assert len(captured) == 2
+    assert captured[0]["max_tokens"] == 256
+    assert captured[1]["max_tokens"] == 2048
     for req in captured:
-        assert "extra_body" not in req
+        assert req["extra_body"] == {"enable_thinking": False}
         assert "stream_options" not in req
         assert "response_format" not in req
 
 
-def test_explicit_config_attaches_thinking_flag_and_response_format():
+def test_explicit_config_attaches_max_tokens_and_response_format():
     captured = []
 
     def handler(**kwargs):
@@ -113,7 +116,7 @@ def test_explicit_config_attaches_thinking_flag_and_response_format():
         ))])
 
     config = load_answerer_config(_base_env(
-        QY_RAG_ANSWER_DISABLE_THINKING="1",
+        QY_RAG_ANSWER_MAX_TOKENS="1024",
         QY_RAG_ANSWER_RESPONSE_FORMAT="json_object",
     ))
     assert config is not None
@@ -121,6 +124,7 @@ def test_explicit_config_attaches_thinking_flag_and_response_format():
 
     draft = answerer("气压多少？", _evidence())
 
+    assert captured[0]["max_tokens"] == 1024
     assert captured[0]["extra_body"] == {"enable_thinking": False}
     assert captured[0]["response_format"] == {"type": "json_object"}
     assert draft._token_usage is None

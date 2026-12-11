@@ -129,7 +129,7 @@ def test_answerer_sends_matched_body_and_neighbor_background_separately():
     request = requests[0]
     assert request["model"] == "test-model"
     assert request["temperature"] == 0.0
-    assert "extra_body" not in request
+    assert request["extra_body"] == {"enable_thinking": False}
     assert request["messages"][0] == {"role": "system", "content": "system rules"}
     payload = json.loads(request["messages"][1]["content"])
     source = payload["evidence"]["evidence_windows"][0]["quoteable_source"]
