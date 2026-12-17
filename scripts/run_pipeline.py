@@ -48,17 +48,18 @@ def main(argv: list[str] | None = None) -> int:
     chunk_args = ["--data-dir", args.data_dir, "--embedding-model", args.embedding_model,
                   "--collection", args.collection, "--require-cleaned"]
     chunk_args.extend(image_enhancement_cli_args(enhancement_settings))
+    index_args = ["--data-dir", args.data_dir,
+                  "--embedding-model", args.embedding_model,
+                  "--device", args.device, "--qdrant-url", args.qdrant_url,
+                  "--collection", args.collection]
+    index_args.extend(image_enhancement_cli_args(enhancement_settings))
     layout_args = ["--data-dir", args.data_dir, "--config", str(args.config)]
 
     actions = {
         "clean": lambda: clean_main(database_args(layout_args.copy())),
         "parse": lambda: parse_main(database_args(layout_args.copy())),
         "chunks": lambda: chunk_main(database_args(chunk_args)),
-        "index": lambda: index_main(database_args(["--data-dir", args.data_dir,
-                                      "--embedding-model", args.embedding_model,
-                                      "--device", args.device, "--qdrant-url", args.qdrant_url,
-                                      "--collection", args.collection],
-                                      include_business_version=False)),
+        "index": lambda: index_main(database_args(index_args, include_business_version=False)),
     }
     stages = ["parse", "clean", "chunks", "index"] if args.stage == "all" else [args.stage]
     for stage in stages:

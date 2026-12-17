@@ -1,12 +1,10 @@
 """统一入库入口：读取解析 JSON，构造 LangChain 文档，生成并落盘检索块。"""
 import os
 import shutil
-from contextlib import ExitStack, contextmanager
 from tempfile import mkdtemp
 from pathlib import Path
 from typing import Any
 import json
-import hashlib
 import re
 import warnings
 
@@ -15,16 +13,14 @@ from qy_rag.ingestion.parser_provenance import (
 )
 from qy_rag.ingestion.duplicate_pages import detect_duplicate_page_groups
 from qy_rag.ingestion.chunk_pipeline import (
-    DocumentBundle, load_documents_with_assets, read_published_chunk_pair,
+    DocumentBundle, load_documents_with_assets,
     split_documents, write_documents_jsonl,
 )
 from qy_rag.ingestion.post_chunk_cleaning import clean_chunk_documents, validate_chunk_documents
-from qy_rag.retrieval.active_releases import release_id_for_metadata
-from qy_rag.schemas.cleaning_report import SUPPORTED_CLEANING_REPORT_SCHEMA_VERSIONS
+from qy_rag.ingestion.layout_cleaning import SUPPORTED_CLEANING_REPORT_SCHEMA_VERSIONS
 from qy_rag.schemas.document import DocumentRecord
 from qy_rag.schemas.image_enhancement import ImageEnhancementSettings
 from qy_rag.storage.asset_manifest import snapshot_document_assets
-from qy_rag.storage.ingestion_state import IngestionStateStore
 from qy_rag.storage.stage_cache import (
     stage_fingerprint,
 )
@@ -101,27 +97,6 @@ def _bind_source_identity(bundle: DocumentBundle,
     return changed
 
 
-def _stamp_local_generation(bundle: DocumentBundle, root: Path, doc_id: str) -> bool:
-    """Bind a deterministic index generation to the exact child and asset input."""
-    documents = (*bundle.parents, *bundle.children)
-    if not documents or any(not item.metadata.get("source_pdf_sha256") for item in documents):
-        return False
-    digest = hashlib.sha256()
-    for item in documents:
-        metadata = {key: value for key, value in item.metadata.items() if key != "index_generation"}
-        digest.update(json.dumps([item.page_content, metadata], ensure_ascii=False,
-                                 sort_keys=True).encode("utf-8"))
-    manifest = root / "assets" / doc_id / "assets.jsonl"
-    content = manifest.read_bytes() if manifest.is_file() else b""
-    digest.update(hashlib.sha256(content).digest())
-    generation = digest.hexdigest()
-    snapshot_document_assets(root, doc_id, generation, content=content)
-    changed = any(item.metadata.get("index_generation") != generation for item in documents)
-    for item in documents:
-        item.metadata["index_generation"] = generation
-    return changed
-
-
 def _generation_metadata(value: Any, generation: str) -> Any:
     if isinstance(value, list):
         return [_generation_metadata(item, generation) for item in value]
@@ -176,44 +151,6 @@ def _matches_published_postgres_outputs(state, doc_id: str, source_hash: str,
     return expected == actual
 
 
-def _initialize_local_publication(state: IngestionStateStore, root: Path, collection: str) -> None:
-    """校验分块对后，在同一事务中登记集合及已部署发布范围。"""
-    if state.list_index_scopes(collection) is not None:
-        return
-    releases: list[tuple[str, str, str | None]] = []
-    processed = root / "processed"
-    candidates = {
-        entry.name.removesuffix(suffix)
-        for suffix in ("_chunks.jsonl", "_parents.jsonl", "_chunk_cache.json")
-        for entry in processed.glob(f"*{suffix}")
-    }
-    for doc_id in sorted(candidates):
-        path = processed / f"{doc_id}_chunks.jsonl"
-        try:
-            bundle = read_published_chunk_pair(path)
-            scopes: set[tuple[str | None, str | None]] = set()
-            for item in (*bundle.parents, *bundle.children):
-                metadata = item.metadata
-                if metadata.get("doc_id") != doc_id:
-                    raise ValueError("Chunk document identity differs from the pair filename")
-                release_id = release_id_for_metadata(metadata)
-                generation = metadata.get("index_generation")
-                if generation is not None and (
-                    not isinstance(generation, str) or not generation.strip() or release_id is None
-                ):
-                    raise ValueError("Invalid chunk publication generation")
-                scopes.add((release_id, generation))
-            if len(scopes) > 1:
-                raise ValueError("Chunk pair contains inconsistent publication identities")
-        except ValueError as exc:
-            raise ValueError(f"Cannot initialize index publication from {path}: {exc}") from exc
-        if bundle.children and scopes:
-            release_id, generation = scopes.pop()
-            if release_id is not None and generation is None:
-                releases.append((doc_id, release_id, None))
-    state.ensure_index_publications(collection, releases)
-
-
 def _snapshot_legacy_assets(root: Path, doc_id: str) -> None:
     manifest = root / "assets" / doc_id / "assets.jsonl"
     if not manifest.is_file():
@@ -225,27 +162,6 @@ def _snapshot_legacy_assets(root: Path, doc_id: str) -> None:
         if isinstance(release_id, str) and re.fullmatch(r"[a-f0-9]{64}", release_id):
             snapshot_document_assets(root, doc_id, release_id, source_sha256=release_id,
                                      content=content)
-
-
-@contextmanager
-def _lock_local_chunk_outputs(root: Path, doc_id: str):
-    """Serialize local producers of a document's working artifacts."""
-    lock_dir = (root / "processed" / "chunk_locks").resolve()
-    lock_path = (lock_dir / f"{doc_id}.lock").resolve()
-    if lock_path.parent != lock_dir:
-        raise ValueError("Invalid chunk output lock identity")
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle, fcntl.LOCK_EX)
-        yield
 
 
 def _chunk_stage_fingerprint(layout: Path, root: Path, payload: dict,
@@ -511,6 +427,8 @@ def run_ingestion(*, data_dir: str | Path = "data", model_path: str | Path = "mo
     root = Path(data_dir)
     if not Path(model_path).expanduser().is_dir():
         raise FileNotFoundError("Tokenizer directory not found")
+    if not database_url:
+        raise ValueError("PostgreSQL database_url is required for run_ingestion")
     selected_enhancement_settings = enhancement_settings or ImageEnhancementSettings()
     layouts = _select_current_layouts(root, doc_ids, require_cleaned)
     stats = {"documents": 0, "parents": 0, "chunks": 0, "oversized_tables": 0,
@@ -519,24 +437,15 @@ def run_ingestion(*, data_dir: str | Path = "data", model_path: str | Path = "mo
              "chunk_cache_hits": 0, "chunk_recomputations": 0}
     document_asset_failures: list[dict[str, Any]] = []
     partial_result = False
-    if database_url:
-        from qy_rag.storage.postgres import PostgresIngestionStateStore
-        state = PostgresIngestionStateStore(database_url, collection=collection)
-    else:
-        state = IngestionStateStore(root / "processed" / "ingestion_state.sqlite3")
+    from qy_rag.storage.postgres import PostgresIngestionStateStore
+    state = PostgresIngestionStateStore(database_url, collection=collection)
     active_runs = {}
-    local_locks = ExitStack()
     try:
-        if not database_url:
-            _initialize_local_publication(state, root, collection)
         for layout in layouts:
             payload = json.loads(layout.read_text(encoding="utf-8"))
             doc_id = payload["doc_id"]
             receipt_path = root / "processed" / f"{doc_id}_chunk_cache.json"
-            if getattr(state, "uses_postgres", False):
-                state.acquire_document_locks({doc_id})
-            else:
-                local_locks.enter_context(_lock_local_chunk_outputs(root, doc_id))
+            state.acquire_document_locks({doc_id})
             verified_source = _chunk_source(layout, root, payload, receipt_path)
             parents_path = root / "processed" / f"{doc_id}_parents.jsonl"
             children_path = root / "processed" / f"{doc_id}_chunks.jsonl"
@@ -570,8 +479,6 @@ def run_ingestion(*, data_dir: str | Path = "data", model_path: str | Path = "mo
                 duplicate_page_groups=duplicate_page_groups)
             _bind_source_identity(bundle, verified_source)
             validate_chunk_documents(bundle.parents, require_chunk_id=False)
-            if not database_url:
-                _stamp_local_generation(bundle, root, doc_id)
             duplicate_page_count = len(duplicate_page_groups)
             fingerprint = _chunk_stage_fingerprint(layout, root, payload, model_path,
                                                   chunk_config)
@@ -597,7 +504,7 @@ def run_ingestion(*, data_dir: str | Path = "data", model_path: str | Path = "mo
                 and verified_source is not None
                 and _matches_published_postgres_outputs(
                     state, doc_id, verified_source[1], bundle))
-            run_id = None if reuse_published else _start_postgres_chunk_run(
+            run_id = None if (reuse_published or verified_source is None) else _start_postgres_chunk_run(
                 state, layout, root, model_path=model_path, chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap, require_cleaned=require_cleaned,
                 business_version=business_version, verified_source=verified_source)
@@ -638,22 +545,18 @@ def run_ingestion(*, data_dir: str | Path = "data", model_path: str | Path = "mo
                                      result={"parents": len(active_parent_ids),
                                              "chunks": len(active_chunk_ids)})
                 finally:
-                    if getattr(state, "uses_postgres", False):
-                        state.release_document_lock(doc_id)
+                    state.release_document_lock(doc_id)
                 active_runs.pop(doc_id)
             elif reuse_published:
                 state.release_document_lock(doc_id)
-            local_locks.close()
     except Exception as exc:
         for doc_id, run_id in active_runs.items():
             try:
                 state.finish_run(run_id, status="failed", error=exc)
             finally:
-                if getattr(state, "uses_postgres", False):
-                    state.release_document_lock(doc_id)
+                state.release_document_lock(doc_id)
         raise
     finally:
-        local_locks.close()
         state.close()
     status = "partial" if partial_result else "succeeded"
     return {**stats, "status": status, "document_asset_failures": document_asset_failures}

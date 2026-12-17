@@ -1,3 +1,314 @@
+# v0.17.80 — 新增 Bad Case 归因分析脚本并打通现有评测体系
+
+## Added
+- `src/qy_rag/schemas/feedback.py`：新增 `BadCaseCategory`（6 类根因）、`BadCaseStatus`（`open` / `fixed` / `verified` / `reopened`）及中文标签映射 `BAD_CASE_CATEGORY_LABELS`。
+- `src/qy_rag/storage/feedback_store.py`：新增 `qa_feedback` 归因字段的幂等迁移（`category`、`bad_case_status`、`expected_answer`、`updated_at`）以及 `count_qa_records`、`list_feedback_with_records`、`update_bad_case_triage`。
+- `scripts/analyze_bad_cases.py`：新增 Bad Case 闭环 CLI，支持 `report`（核心指标与 6 类根因分布报告）、`triage`（人工归因与参考答案录入）、`export-gold`（导出符合 `GoldCase` / `PredictionRecord` 契约的评测集）与 `sync-eval`（读取 `scripts/evaluate_rag.py` 的 `results.json` 回写 `verified` / `reopened` 状态）。
+- `tests/unit/test_analyze_bad_cases.py`：新增端到端单元测试覆盖统计报告、人工归因、导出 Gold 契约校验与评测结果回写复发率计算。
+
+## Changed
+- 同步递增 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.80`。
+
+## Removed
+- 无。
+
+## Verification
+- 定向测试：`python -m pytest tests/unit/test_analyze_bad_cases.py tests/contract/test_feedback_api.py tests/contract/test_qa_record_persistence.py tests/unit/test_api_version.py -q`（6 passed）。
+- 全量默认测试：`python -m pytest -q`（**593 passed, 57 deselected**，较基线 592 passed 新增 1 条）。
+- 未执行项：基于真实线上反馈数据的 `evaluate_rag.py` 外部评审模型端到端实测。
+
+# v0.17.79 — 后端自动保存问答记录并通过 record_id 关联用户反馈
+
+## Added
+- `src/qy_rag/storage/feedback_store.py`：新增 `qa_records` 表与 `save_qa_record`，持久化每轮问答的原问题、改写问题、多轮历史、回答正文、状态、引用来源、检索上下文快照、命中分块 ID、重排分数、模型 ID、耗时与 Token 用量，并返回 `record_id`。
+- `src/qy_rag/schemas/api.py`：`AnswerResponse` 新增可选字段 `record_id: str | None = None`。
+- `src/qy_rag/api/main.py`：新增 `_persist_qa_record`，在 `/answer` 与 `/answer/stream` 的正常回答与短路拒答路径自动落盘问答记录并写入 `record_id`（落盘失败仅记录日志，不阻塞主链路）。
+- `tests/contract/test_qa_record_persistence.py`：新增 2 条契约测试覆盖问答记录落盘、与 `POST /feedback` 通过 `record_id` 关联查询以及落盘异常不阻塞响应。
+
+## Changed
+- `src/qy_rag/api/web/app.js`：`renderResponse` 与 `renderFeedbackControls` 透传 `response.record_id` 至 `POST /feedback`。
+- 同步递增 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.79`。
+
+## Removed
+- 无。
+
+## Verification
+- 定向测试与语法检查：`python -m pytest tests/contract/test_qa_record_persistence.py tests/contract/test_feedback_api.py tests/unit/test_api_version.py -q`（5 passed）及 `node --check src/qy_rag/api/web/app.js`（exit 0）。
+- 全量默认测试：`python -m pytest -q`（**592 passed, 57 deselected**，较基线 590 passed 新增 2 条）。
+- 未执行项：在线启动 Web 服务后的端到端问答落盘与反馈关联验证。
+
+# v0.17.78 — 新增 POST /feedback 反馈接口与本地 SQLite 持久化
+
+## Added
+- `src/qy_rag/schemas/feedback.py`：新增 `FeedbackRequest`、`FeedbackResponse` 与 `FeedbackRating` 契约模型。
+- `src/qy_rag/storage/feedback_store.py`：新增 `resolve_feedback_db_path` 与 `save_feedback`，将用户点赞/点踩、补充意见、问答内容与引用来源写入本地 SQLite（默认 `data/feedback/qa_feedback.sqlite3`，支持 `QY_RAG_FEEDBACK_DB_PATH` 覆盖）。
+- `src/qy_rag/api/main.py`：新增 `POST /feedback` 接口。
+- `tests/contract/test_feedback_api.py`：新增 2 条契约测试覆盖正常提交落盘与非法入参校验。
+
+## Changed
+- `src/qy_rag/api/web/app.js`：`renderFeedbackControls` 接入 `POST /feedback`，点击“👍 有帮助”或提交“👎 待改进”意见时向后端提交并展示提交结果。
+- 同步递增 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.78`。
+
+## Removed
+- 无。
+
+## Verification
+- 定向测试与语法检查：`python -m pytest tests/contract/test_feedback_api.py tests/unit/test_api_version.py -q`（3 passed）及 `node --check src/qy_rag/api/web/app.js`（exit 0）。
+- 全量默认测试：`python -m pytest -q`（**590 passed, 57 deselected**，较基线 588 passed 新增 2 条）。
+- 未执行项：浏览器端在线点击联调（待启动 Web 服务后在页面确认）。
+
+# v0.17.77 — 前端回答卡片新增用户反馈按钮
+
+## Added
+- `src/qy_rag/api/web/app.js`：新增 `renderFeedbackControls`，在每条助手回答底部工具栏增加“👍 有帮助”与“👎 待改进”反馈按钮，支持互斥选中态切换；点击“待改进”展开轻量补充意见输入框与提交/收起操作。
+- `src/qy_rag/api/web/styles.css`：新增 `.feedback-button`、`.feedback-note`、`.feedback-panel`、`.feedback-input` 及 `.feedback-submit-button` 样式。
+
+## Changed
+- 同步递增 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.77`。
+
+## Removed
+- 无。
+
+## Verification
+- JS 语法检查：`node --check src/qy_rag/api/web/app.js`（exit 0）。
+- 全量默认测试：`python -m pytest -q`（**588 passed, 57 deselected**）。
+- 未执行项：浏览器端可视化点击验证（待启动 Web 服务后在页面确认）；后端持久化与 `/feedback` 接口按本次范围暂未接入。
+
+# v0.17.76 — 落实 P1-1 字段语义区分与 P1-2 图纸名称召回保护
+
+## Added
+- `src/qy_rag/agent/graph.py`：新增 `extract_real_section_path` 与 `extract_document_title`，严格区分原文真实章节与 `__document__` / 文件名派生占位标题。
+- `src/qy_rag/retrieval/retriever.py`：新增 `is_visual_drawing_query`、`normalize_drawing_name`、`extract_drawing_query_target`、`_recall_matching_drawing_candidates` 与 `_apply_visual_drawing_protection`，针对明确索要图纸/原图的查询，补充归一化图名/文件名匹配召回，并在满足视觉意图、图名高度匹配、无机型冲突及正式图片关联四个条件时进行候选保护。
+- `tests/unit/test_p1_fields_and_drawing_recall.py`：新增 4 条回归测试覆盖 P1-1 与 P1-2。
+
+## Changed
+- `src/qy_rag/api/presenters.py`：`_readable_citations` 改用 `extract_real_section_path`，不再将 `heading_path` 中的文档级占位或文件名派生标题输出为 `section_path`。
+- `src/qy_rag/agent/answerer.py`：`_evidence_payload` 显式区分 `source_pdf_name`、`document_title` 与真实 `section_path`，并更新 `ANSWER_SYSTEM_PROMPT` 约束模型严格区分文件名、文档标题、图纸标题（有原文依据时展示）与真实章节。
+- 同步递增 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.76`。
+
+## Removed
+- 无。
+
+## Verification
+- 定向回归：`python -m pytest tests/unit/test_p1_fields_and_drawing_recall.py -q`（4 passed）。
+- 全量默认测试：`python -m pytest -q`（**588 passed, 57 deselected**，较基线 584 passed 新增 4 条）。
+- 未执行项：需本地启动 PostgreSQL/Qdrant 与在线问答模型的端到端实测（Q09/Q11/Q34 在线评测待服务就绪后复跑）。
+
+# v0.17.75 — 落实 P0 证据校验护栏（可见引用约束、整题拒答拦截、未证单位修正与评测引用程序校验）
+
+## Added
+- `src/qy_rag/agent/graph.py`：新增 `_is_full_abstention_text`（识别整题拒答并清空引用/图片）与 `_sanitize_unverified_numeric_units`（还原模型为原文无单位数字自行补写的单位）。
+- `src/qy_rag/agent/answerer.py`：新增 `_extract_snapshot_texts`，从 LLM 实际可见的 `evidence_snapshot` 提取可引用正文与图片原生文字。
+- `evaluation/judge/scorer.py`：新增 `_extract_context_ranks` 与 `_programmatic_citation_checks`，在 `score_case` 计算 A 维前程序化校验回答中的所有 `[n]` 是否真实存在于 `retrieved_contexts`。
+- `tests/unit/test_p0_evidence_guards.py`：新增 5 条回归测试覆盖 P0-2 ～ P0-5。
+
+## Changed
+- `src/qy_rag/agent/graph.py` 与 `src/qy_rag/agent/answerer.py`：`finalize_markdown_draft` 支持 `allowed_citation_numbers` 与 `evidence_texts`，`OpenAICompatibleAnswerer` 在非流式与流式路径均将本次 `evidence_snapshot` 传入 `_finalize_answer`，严格禁止引用模型未看到的窗口编号。
+- 同步递增 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.75`。
+
+## Removed
+- 无。
+
+## Verification
+- 定向回归：`python -m pytest -q tests/unit/test_p0_evidence_guards.py tests/test_answerer.py tests/evaluation/test_judge_scorer.py tests/unit/test_answer_stream_contract.py tests/unit/test_api_version.py`（全量通过）。
+- 全量默认测试：`python -m pytest -q`（**584 passed, 57 deselected**，较基线 579 passed 新增 5 条）。
+
+# v0.17.73 — 清理旧代码残留与收敛重复图片过滤逻辑
+
+## Added
+- `src/qy_rag/retrieval/retriever.py`：提取公共辅助函数 `filter_page_render_images`，统一处理“同页存在局部图时过滤整页 `pymupdf_page` 渲染图”逻辑。
+
+## Changed
+- `src/qy_rag/parsing/router.py` 与 `tests/test_page_router.py`：将活跃路由主路径 `_legacy_route` / `_legacy_candidate` / `_select_legacy_mineru_pages` 重命名为 `_route_pages` / `_candidate_pages` / `_select_mineru_pages`。
+- `src/qy_rag/api/presenters.py` 与 `src/qy_rag/retrieval/retriever.py`：三处重复的 `pymupdf_page` 过滤逻辑统一复用 `filter_page_render_images`。
+- `src/qy_rag/retrieval/qdrant_store.py`：移除 `_point_id` 无用参数 `generation`。
+- `scripts/run_web_qa_batch.py`：清理旧 Schema 字段 `doc_id` / `asset_ref` 的无效 fallback。
+- `src/qy_rag/api/main.py`、`tests/test_answer_api.py`、`tests/unit/test_answer_stream_contract.py`：移除未使用的 `INSUFFICIENT_EVIDENCE_ANSWER` 导入及恒为 `None` 的 `_RetrievalStats.rerank_ms` 字段。
+- 同步递增 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.73`。
+
+## Removed
+- 直接删除（按用户要求不归档）无生产调用的孤立评估模块与对应单测：`evaluation/gold_set.py`、`evaluation/run_metadata.py`、`tests/evaluation/test_gold_set.py`、`tests/evaluation/test_run_metadata_and_gate.py`。
+- `.env.example`：删除无代码引用的 `QY_RAG_ANSWER_RESPONSE_FORMAT` 与 `QY_RAG_ANSWER_STREAM_INCLUDE_USAGE`。
+
+## Verification
+- 全量默认测试：`python -m pytest -q`（**578 passed, 57 deselected**，孤立 evaluation 单测移除后 deselected 由 66 降为 57）。
+
+# v0.17.72 — 修复全链路排查发现的 5 项运行时隐患
+
+## Added
+- `tests/test_run_pipeline_cli.py`：新增 `test_pipeline_forwards_image_enhancement_settings_to_index`。
+- `tests/unit/test_model_server.py`：新增 `test_model_server_rerank_returns_503_when_reranker_disabled`。
+- `tests/evaluation/test_judge_scorer.py`：新增 `test_load_predictions_rejects_error_status`。
+- `tests/test_answer_api.py`：新增 `test_resolve_effective_question_returns_503_when_answerer_uninitialized`。
+
+## Changed
+- `src/qy_rag/agent/answerer.py`：将 `_evidence_payload` 中的 `source_pdf_name` 导入改为 `qy_rag.storage.asset_manifest`，消除 `agent -> api` 反向依赖。
+- `scripts/run_pipeline.py`：调用 `index_main` 时补齐 `image_enhancement_cli_args(enhancement_settings)` 透传。
+- `evaluation/judge/runner.py`：`load_predictions` 不再将 `"http_error"` / `"error"` 等失败状态静默强转为 `"answered"`，遇到非预期状态直接抛出 `ValueError`。
+- `src/qy_rag/api/main.py`：模块级初始化 `app.state.answerer = None`，并在 `_resolve_effective_question` 中增加空值守卫（未初始化时返回 503）。
+- `src/qy_rag/serving/model_server.py`：`/rerank` 在 `app.state.reranker is None` 时返回 HTTP 503，避免 `AttributeError` 500 崩溃。
+- 同步递增 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.72`。
+
+## Removed
+- 无模块退役归档、无兼容分支。
+
+## Verification
+- 定向回归测试：`python -m pytest tests/test_run_pipeline_cli.py tests/unit/test_model_server.py tests/unit/test_api_version.py tests/evaluation/test_judge_scorer.py tests/test_answer_api.py -o "addopts=" -q`（**67 passed, 0 failed**）。
+- 全量默认测试：`python -m pytest -q`（**578 passed, 66 deselected**，较 v0.17.71 增加 3 条默认回归测试 + 1 条 evaluation 回归测试）。
+
+# v0.17.71 — 评审执行器并发加速、逐题进度与断点续跑
+
+## Added
+- `evaluation/judge/runner.py`：`run_judge_evaluation` 新增 `max_workers`（默认 `4`，基于 `ThreadPoolExecutor` 并发请求）、`resume`（断点续跑，跳过 `output_dir/results.json` 中已完成题目并每题增量落盘）与 `show_progress`（实时逐题进度与耗时输出），同时保证输出严格按 `gold_cases` 原顺序排列。
+- `scripts/evaluate_rag.py`：新增 `--workers`（默认 `4`）与 `--resume` CLI 参数。
+- `tests/evaluation/test_judge_scorer.py`：新增 `test_run_judge_evaluation_concurrent_preserves_order_and_supports_resume`。
+
+## Changed
+- 同步递增 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.71`。
+
+## Removed
+- 无模块退役归档、无兼容分支。
+
+## Verification
+- `python -m pytest tests/evaluation/test_judge_scorer.py -o "addopts=" -q`：**12 passed, 0 failed**。
+- `python -m pytest tests/unit/test_api_version.py -q`：**1 passed, 0 failed**。
+- 未执行验证：真实 60 题外部 Judge API 并发耗时压测（实际加速比待实测）。
+
+# v0.17.70 — 修复内嵌评审 AI 无法评测 M / F / A 指标
+
+## Added
+- `scripts/run_web_qa_batch.py` 新增 `_format_retrieved_contexts()` 与 `--no-contexts` 参数，默认调用 `/search` 落盘带 `[rank]` 编号与来源头（文件名、页码）的 `retrieved_contexts`。
+- `tests/evaluation/test_judge_scorer.py` 新增 `test_judge_client_retries_when_key_point_checks_empty_for_answerable_case` 与 `test_format_retrieved_contexts_attaches_rank_and_source_header`。
+
+## Changed
+- `evaluation/judge/judge_client.py`：`JUDGE_SYSTEM_PROMPT` 明确当 `gold.key_points` 为空时必须从 `gold_answer` 拆解核心要点（`kp1`/`kp2`...）填充 `key_point_checks`，并明确 `faithfulness_checks`/`citation_checks` 对照带 `[n]` 编号的 `retrieved_contexts` 原文核验；`OpenAIJudgeClient.verify` 对 `answerable` 且 `gold_answer` 非空但返回空 `key_point_checks` 的情况触发重试与报错。
+- `scripts/evaluate_rag.py`：评审前检测已回答预测记录是否缺失 `retrieved_contexts` 并输出明确警告。
+- 同步递增 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.70`。
+
+## Removed
+- 删除 `scripts/run_web_qa_batch.py` 中默认关闭的 `--with-contexts` 参数（替换为默认采集 + `--no-contexts` 可选关闭），全局扫描无残留引用。
+
+## Verification
+- `python -m pytest tests/evaluation/test_judge_scorer.py -o "addopts=" -q`：**11 passed, 0 failed**。
+- 未执行验证：重新运行 60 题 Web 问答采集与真实外部 Judge API 全量评测（待用户启动本地服务并运行验证）。
+
+# v0.17.68 — 检索耗时优化（默认启动预热、重排截断与长度收紧、并发编码、发布范围 TTL 缓存）
+
+## Added
+- `src/qy_rag/retrieval/retriever.py` 新增 `DEFAULT_RERANK_TOP_N = 18`，`EvidenceRetriever.__init__` 与 `make_retriever` 新增 `rerank_top_n` 参数，在 RRF 融合并过滤冲突机型后截断候选再送入 CrossEncoder 重排。
+- `src/qy_rag/api/main.py` 新增 `_cached_retriever()`（供启动预热与检索图共享 `EvidenceRetriever` 实例及其稀疏覆盖校验缓存）、`DEFAULT_RELEASE_CACHE_TTL_SECONDS = 30.0` 与 `_ACTIVE_RELEASE_CACHE`（支持 `QY_RAG_RELEASE_CACHE_TTL_SECONDS` 环境变量配置，`_clear_retrieval_caches()` 时同步清空）。
+- 新增单测 `tests/unit/test_retrieval_latency_optimizations.py`（5 项测试覆盖 `DEFAULT_RERANKER_MAX_LENGTH == 512`、`rerank_top_n` 截断、Dense/Sparse 并发编码、`_active_release_snapshot()` TTL 缓存命中/清空/禁用，以及启动预热触发稀疏覆盖校验）。
+
+## Changed
+- `src/qy_rag/api/main.py`：`_preload_retrieval_models()` 改为启动时默认开启（仅 `QY_RAG_PRELOAD_MODELS=0/false/no` 时关闭，pytest 未显式配置时跳过），并在预热阶段提前执行 `_validate_sparse_coverage()` 消除首查两次 `exact=True` Qdrant count 冷启动尖刺。
+- `src/qy_rag/retrieval/reranker.py`：`DEFAULT_RERANKER_MAX_LENGTH` 从 `1024` 收紧至 `512`。
+- `src/qy_rag/retrieval/retriever.py`：`_hybrid_rrf_matches()` 使用 `ThreadPoolExecutor(max_workers=2)` 并发执行 `embeddings.embed_query()` 与 `sparse_embedding.embed_query()`。
+- 同步更新 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.68`，并同步更新既有单测 `tests/test_answerer.py`、`tests/unit/test_reranker_offline.py` 与 `tests/test_answer_api.py` 的断言。
+
+## Removed
+- 无模块退役归档、无兼容分支。
+
+## Verification
+- `D:\Anaconda3\envs\mu-rag\python.exe -m pytest tests/unit/test_retrieval_latency_optimizations.py tests/unit/test_reranker_offline.py tests/test_answerer.py::test_reranker_defaults_to_bounded_max_length tests/test_answer_api.py::test_active_release_snapshot_refreshes_each_call -q`：**9 passed, 0 failed**。
+- 全量回归（更新上述 3 项旧测试前）`D:\Anaconda3\envs\mu-rag\python.exe -m pytest -q`：**570 passed, 4 failed, 59 deselected**（其中 3 项为上述已同步并验证通过的旧契约断言；余下 1 项为既有本地数据依赖用例 `tests/test_answer_api.py::test_answer_exposes_real_pdf_source_and_manifest_image`，与本次改动无关）。
+- 未执行验证：重启 API 服务后的真实端到端检索耗时压测与召回/MRR 对比（实际降幅待实测）。
+
+# v0.17.67 — 流式显示增量渲染、Markdown 表格支持与中断状态区分
+
+## Added
+- `src/qy_rag/api/web/app.js` 新增：
+  - `isNearBottom(threshold = 80)`：仅在用户处于页面底部附近时自动跟随滚动，避免向上回看历史时被强拉回底部。
+  - `parseMarkdownBlocks()`、`renderMarkdownBlock()`、`patchStreamMarkdown()`：按顶级 Markdown 块增量比对与复用 DOM 节点，避免每帧全量清空重建导致的闪烁和无法划选复制；同时新增 GFM Markdown 表格解析与渲染（`<div class="table-wrap"><table>...</table></div>`，支持列对齐与单元格内行内语法）。
+  - `sanitizeStreamingMarkdown()`：流式吐字期间除剥离完整 `[n]` 外，暂隐末尾未闭合的 `[` / `[12` 引用前缀及围栏代码块外末尾悬空的 `**` / `*` / `` ` `` 残片，消除“半截闪现”。
+  - `createProcessPanel` 新增 `stop(message)` 方法，使用中性态 `data-state="stopped"`（“已停止生成”）与红色 `fail()`（“处理中断”）区分。
+- `src/qy_rag/api/web/styles.css` 新增 `.message-body .table-wrap` / `table` / `th` / `td` 表格样式，以及 `.process-panel[data-state="stopped"]`、`.process-step[data-state="stopped"]` 和 `.request-stopped` 中性停止样式。
+- 新增单测 `tests/unit/test_web_streaming_ui.py`（4 项测试覆盖流式残片清洗、GFM 表格解析与前缀 DOM 节点复用、过程面板停止/报错状态区分、后端流式客户端断开退出）。
+
+## Changed
+- `src/qy_rag/api/web/app.js`：`flushStreamMarkdown()`、`renderResponse()` 与 `submitQuestion()` 改用增量块级渲染、条件自动跟随滚动，并在用户主动点击“停止生成”时保留已生成正文并展示中性停止态。
+- `src/qy_rag/api/main.py`：`_stream_answer_events()` 显式捕获 `GeneratorExit` 安静退出；版本号同步递增至 `0.17.67`（同步 `pyproject.toml` 与 `README.md`）。
+
+## Removed
+- 移除 `app.js` 中 `flushStreamMarkdown()` 与 `renderResponse()` 复用流式容器时的全量清空重建逻辑（`textContent = ""`）；无模块退役归档、无兼容分支。
+
+## Verification
+- `node --check src/qy_rag/api/web/app.js`：通过。
+- `D:\Anaconda3\envs\mu-rag\python.exe -m pytest tests/unit/test_web_streaming_ui.py -q`：**4 passed, 0 failed**。
+- `D:\Anaconda3\envs\mu-rag\python.exe -m pytest -q`：**568 passed, 1 failed, 59 deselected**（唯一失败项为既有本地数据依赖用例 `tests/test_answer_api.py::test_answer_exposes_real_pdf_source_and_manifest_image`，因本地 `data/processed/417ac9b898fe7e2f_chunks.jsonl` 中不存在硬编码 `chunk_id="138013e663cc46bcf643"`，与本次改动无关）。
+- 未执行验证：真实浏览器手工交互目测（长回答划选复制、向上滚动防拉回、宽表格横向滚动、点击停止生成视觉效果）。
+
+# v0.17.66 — P2 离线切片前缀加固、applicable_models 规范化与孤儿资产清理
+
+## Added
+- `src/qy_rag/ingestion/chunk_pipeline.py` 新增 `_build_chunk_prefix()` 与 `_prepend_chunk_prefix()`，为正文与表格切片（含跨页/超限表格拆分子块与原子表格）确定性拼接 `[文档 | 适用机型 | 章节]\n` 前缀（空槽位自动省略，幂等防重复，并计入 `chunk_size` 预算）。
+- `scripts/cleanup_stale_qdrant_points.py` 新增 `scan_collection_points()`（将身份残缺/损坏点单列为 `malformed_points`，新增 `--prune-malformed` 显式清理开关）与 `cleanup_orphan_assets()`（新增 `--prune-orphan-assets` 开关，在排他集合锁内清理已退役文档的 `data/assets/{doc_id}/` 目录、过期历史快照及未被引用的孤儿图片/`.tmp` 文件，默认 dry-run）。
+- 新增离线单测 `tests/unit/test_p2_chunk_prefix_and_cleanup.py`（5 项测试覆盖前缀拼接、跨页表格拆分、幂等性、Qdrant `payload.applicable_models` 规范化、残缺 Qdrant 点分离及孤儿资产 dry-run/apply 清理）。
+
+## Changed
+- `src/qy_rag/ingestion/structured_chunking.py` 与 `src/qy_rag/retrieval/qdrant_store.py` 统一将 `applicable_models` 规范化为去空白、去重保序的 `list[str]`（无机型时显式写入 `[]`），确保完整落入 Qdrant 顶层 `payload` 与 `payload["metadata"]`。
+- 同步更新 `pyproject.toml`、`README.md` 与 `src/qy_rag/api/main.py` 版本号至 `0.17.66`，并更新 `tests/unit/test_pilot_ops_safety.py` 预期字典包含 `malformed_points`。
+
+## Removed
+- 替换 `chunk_pipeline.py` 原仅含 `"章节路径：..."` 的正文前缀构造；无模块退役归档、无兼容分支、未触碰在线问答链路。
+
+## Verification
+- `D:\Anaconda3\envs\mu-rag\python.exe -m pytest -q`：**565 passed, 59 deselected, 0 failed**（较 v0.17.65 新增 5 项离线单测）。
+- 未执行验证：42 份活跃文档的离线重跑（`build_chunks.py --require-cleaned`、`index_chunks.py` 及 `cleanup_stale_qdrant_points.py --prune-orphan-assets` 实库 dry-run/apply），待 PostgreSQL 与 Qdrant 服务就绪后执行。
+
+# v0.17.65 — P1-3 架构瘦身与入口收口（退役 SQLite/parent_store/ask.py）
+
+## Added
+- 新增 PostgreSQL 增量迁移 `src/qy_rag/storage/migrations/003_embedding_checkpoints.sql` 与 `PostgresEmbeddingCheckpointStore`，按 `(collection_name, doc_id, chunk_id, embedding_hash)` 持久化稠密/稀疏向量断点。
+- 新增存储收口契约测试（验证 `run_ingestion`、`load_active_index_scopes`、`load_protected_index_scopes`、`index_access` 与 `scripts/index_chunks.py` 在缺失 `database_url` 时显式报错，拒绝静默回退 SQLite）及断点 float32 打包/解包与 PG 多集合隔离测试。
+
+## Changed
+- `scripts/index_chunks.py`、`src/qy_rag/ingestion/pipeline.py`、`src/qy_rag/retrieval/active_releases.py`、`src/qy_rag/storage/index_access.py` 与 `src/qy_rag/retrieval/qdrant_store.py` 统一收口至 PostgreSQL + Qdrant + 本地磁盘文件三件套，强制要求 PostgreSQL `database_url` 并使用 PG advisory lock。
+- `src/qy_rag/retrieval/retriever.py` 移除本地父块存储依赖，父块元数据统一由 `load_retrieval_parents()` 从 PostgreSQL 读取；同步移除 `src/qy_rag/api/main.py` 冗余 `parent_store_path=None` 参数并递增 API 版本至 `0.17.65`。
+- 同步更新 `docs/rag_pipeline_diagrams.md`、`README.md` 与 `pyproject.toml`，并将受影响的纯内存单元测试改为最小内存状态/断点桩，保持 P0 在线问答与对外 API 契约不变。
+
+## Removed
+- 退役并归档至 `../_archive/0.17.64_2026-12-15/`（附 `MANIFEST.md`）：
+  - `src/qy_rag/storage/ingestion_state.py`（本地 SQLite 状态库）
+  - `src/qy_rag/storage/embedding_checkpoints.py`（本地 SQLite 断点库）
+  - `scripts/ask.py`（独立直连 Qdrant 命令行检索入口，方案 A 彻底退役，问答与评测统一走 FastAPI `/answer`、`/answer/stream`、`/search`）
+  - `tests/unit/test_index_cleanup_coordination.py`（本地文件锁测试，由 PG advisory lock 集成测试替代）
+- 删除 `src/qy_rag/retrieval/retriever.py` 中的 `_LocalJsonDocStore`、`parent_docstore`、`save_parents`、`_parent_store_key`、`docstore`、`parent_store_path` 及 `get_parent()`；删除 `index_access.py` 本地文件锁分支与 `pipeline.py`/`index_chunks.py` 中所有本地 SQLite/发布兜底分支。
+
+## Verification
+- `D:\Anaconda3\envs\mu-rag\python.exe -m pytest -q`：**560 passed, 59 deselected, 0 failed**（修改前默认套件 568 passed + 3 个基线环境差异项；退役 6 个旧 SQLite/本地锁测试并新增 3 个存储收口与断点契约测试）。
+- 全仓旧机制残留扫描（`sqlite3`、`IngestionStateStore`、`EmbeddingCheckpointStore`、`parent_docstore`、`save_parents`、`parent_store_path`、`_LocalJsonDocStore`、`index_locks`、`ask.py`）：**0 条可执行残留路径**。
+- 未执行验证：`pytest -q -m postgres tests/test_postgres_storage.py tests/integration/test_index_cleanup_postgres.py`（本地 `127.0.0.1:5432` PostgreSQL 服务当前未启动，11 项全部 `ConnectionTimeout`）；启动 Docker PostgreSQL 后需执行该集成测试及在线 `/answer`、`/answer/stream` smoke 验证，随后再备份并清理磁盘遗留的 `data/parent_store/`、`data/processed/ingestion_state.sqlite3` 与 `data/processed/embedding_checkpoints.sqlite3`。
+
+# v0.17.64 — 区分物料编号前缀与整机规格
+
+## Added
+- 三项回归测试覆盖真实 Q09 物料表、分组编号、图纸名和整机与零件号混合查询。
+
+## Changed
+- 无前缀规格提取会跳过带分组与数字序号的物料编号。完整 RZ 型号、机型权重、重排阈值、文档配额和图片绑定均保持原样。
+
+## Removed
+- 移除将上述物料前缀直接计为机型的行为。无模块归档、旧接口或新增兼容分支。检查了过滤、加权与多机型覆盖调用点，无题号或文档特例。
+
+## Verification
+- python -m pytest -q tests/unit/test_model_matching.py 修改前 3 失败、6 通过。修复后连同跨文档、检索及回答器测试 73 通过、1 未选。python -m pytest -q 562 通过、58 未选。
+- 独立复核及真实 Q09 单题复测通过召回检查。2516E-X轴装配爆炸图.PDF 第 1 页物料序号 28 为电机顶紧件，返回 8 个窗口和整页原图。生成正文仍用文件名代替图签“横梁组爆炸图”并输出图片路径，未验收整题。未修改人工答案或重跑其他真实题目。
+
+# v0.17.63 — 精简回答范围与流式生成计时
+
+## Added
+- 流式正式回答请求上游用量，新增 generation_metrics 日志及三项契约测试。缺失指标记 null，正文及密钥不写入该日志。
+
+## Changed
+- 优先回答用户指定资料和字段，合并重复排查说明，保留必要条件、警告、引用、图纸定位和部分回答规则。输出上限及检索路径不变。上游须支持 stream_options.include_usage，现有 SSE 字段不变。
+
+## Removed
+- 原位替换重复的步骤与图片说明，无退役模块、归档或新增兼容分支。
+
+## Verification
+- 新测试初跑 2 失败，恢复章节和复合问题约束后，定向 50 通过、1 未选。python -m pytest -q 首轮 558 通过、1 失败、58 未选，最终 559 通过、58 未选。
+- scripts/run_web_qa_batch.py --limit 10 使用独立 API，两轮只测 Q01–Q10。最终 51.447 秒，9 次生成合计 27.523 秒，均正常结束。Q01 首次检索 8.540 秒且仍有额外案例，Q07 选项缺名，Q09 未命中。与历史运行的输入和负载不完全相同。未运行其余 50 题，完整质量未验收。
+
 # v0.17.62 — 跨窗口轮询选图、透出文档名与章节并强化防错配 Prompt
 
 ## Changed

@@ -22,23 +22,17 @@ def load_active_index_scopes(
     data_dir: str | Path, *, database_url: str | None = None,
     collection: str = "qy_rag_chunks_v1",
 ) -> dict[str, IndexScopeValue]:
-    """Read the currently published index snapshot, independent of staged artifacts."""
-    root = Path(data_dir)
-    if database_url:
-        from qy_rag.storage.postgres import PostgresIngestionStateStore
+    """Read the currently published index snapshot from PostgreSQL."""
+    del data_dir
+    if not database_url:
+        raise ValueError("PostgreSQL database_url is required to load active index scopes")
+    from qy_rag.storage.postgres import PostgresIngestionStateStore
 
-        state = PostgresIngestionStateStore(database_url, collection=collection, apply_migrations=False)
-        try:
-            rows = state.list_active_index_scopes()
-        finally:
-            state.close()
-    else:
-        from qy_rag.storage.ingestion_state import read_local_index_scopes
-
-        path = root / "processed" / "ingestion_state.sqlite3"
-        rows = read_local_index_scopes(path, collection)
-        if rows is None:
-            raise ValueError(f"No index publication is registered for collection {collection!r}")
+    state = PostgresIngestionStateStore(database_url, collection=collection, apply_migrations=False)
+    try:
+        rows = state.list_active_index_scopes()
+    finally:
+        state.close()
     if not rows:
         raise ValueError("No published index scopes are available for retrieval filtering")
     return {doc_id: (release_id, generation) for doc_id, release_id, generation in rows}
@@ -112,27 +106,13 @@ def index_generation_condition(generation: str | None):
 def load_protected_index_scopes(data_dir: str | Path, *, database_url: str | None = None,
                                 collection: str = "qy_rag_chunks_v1") -> set[IndexScope]:
     """读取仍可索引或重试的当前代次；清理者须在排他集合锁内调用。"""
-    if database_url:
-        from qy_rag.storage.postgres import PostgresIngestionStateStore
+    del data_dir
+    if not database_url:
+        raise ValueError("PostgreSQL database_url is required to load protected index scopes")
+    from qy_rag.storage.postgres import PostgresIngestionStateStore
 
-        state = PostgresIngestionStateStore(database_url, collection=collection, apply_migrations=False)
-        try:
-            return set(state.list_protected_index_scopes())
-        finally:
-            state.close()
-    from qy_rag.ingestion.chunk_pipeline import read_published_chunk_pair
-
-    scopes = set()
-    for path in sorted((Path(data_dir) / "processed").glob("*_chunks.jsonl")):
-        pair = read_published_chunk_pair(path)
-        for document in (*pair.parents, *pair.children):
-            metadata = document.metadata
-            doc_id = metadata.get("doc_id")
-            release_id = release_id_for_metadata(metadata)
-            generation = metadata.get("index_generation")
-            if not isinstance(doc_id, str) or not doc_id or not release_id:
-                raise ValueError("Staged chunks have no verifiable index scope")
-            if generation is not None and (not isinstance(generation, str) or not generation.strip()):
-                raise ValueError("Staged chunks have an invalid index generation")
-            scopes.add((doc_id, release_id, generation))
-    return scopes
+    state = PostgresIngestionStateStore(database_url, collection=collection, apply_migrations=False)
+    try:
+        return set(state.list_protected_index_scopes())
+    finally:
+        state.close()

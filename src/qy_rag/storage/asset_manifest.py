@@ -2,9 +2,19 @@
 from __future__ import annotations
 
 import json
+import threading
 from uuid import uuid4
 from pathlib import Path, PureWindowsPath
 from typing import Any
+
+_ASSET_CACHE_LOCK = threading.Lock()
+_ASSET_MANIFEST_CACHE: dict[tuple[Path, str], tuple[int, int, tuple[dict[str, Any], ...]]] = {}
+
+
+def clear_asset_manifest_cache() -> None:
+    """清空本地资产清单内存缓存（供测试或显式刷新使用）。"""
+    with _ASSET_CACHE_LOCK:
+        _ASSET_MANIFEST_CACHE.clear()
 
 
 def source_pdf_name(source_path: object) -> str | None:
@@ -84,13 +94,31 @@ def load_document_assets(data_dir: str | Path, doc_id: str, *,
             manifest = legacy
     if not manifest.is_file():
         return []
+    stat = manifest.stat()
+    cache_key = (manifest, doc_id)
+    with _ASSET_CACHE_LOCK:
+        cached = _ASSET_MANIFEST_CACHE.get(cache_key)
+        raw_records = (
+            cached[2]
+            if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size
+            else None
+        )
+    if raw_records is None:
+        parsed: list[dict[str, Any]] = []
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if record.get("doc_id") == doc_id:
+                parsed.append(record)
+        raw_records = tuple(parsed)
+        with _ASSET_CACHE_LOCK:
+            _ASSET_MANIFEST_CACHE[cache_key] = (stat.st_mtime_ns, stat.st_size, raw_records)
     records = []
-    for line in manifest.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
+    for raw in raw_records:
+        if not _valid_asset_ref(root, doc_id, raw.get("asset_ref")):
             continue
-        record = json.loads(line)
-        if record.get("doc_id") != doc_id or not _valid_asset_ref(root, doc_id, record.get("asset_ref")):
-            continue
+        record = dict(raw)
         if not _valid_asset_ref(root, doc_id, record.get("enhanced_ref")):
             record.pop("enhanced_ref", None)
         records.append(record)

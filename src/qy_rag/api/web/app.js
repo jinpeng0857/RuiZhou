@@ -167,8 +167,49 @@ function renderInlineMarkdown(parent, value) {
   appendText(parent, source.slice(lastIndex));
 }
 
-function renderMarkdown(container, markdown) {
+function isNearBottom(threshold = 80) {
+  const doc = document.documentElement;
+  return doc.scrollHeight - (window.scrollY + window.innerHeight) <= threshold;
+}
+
+function isTableSeparatorLine(line) {
+  return /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line)
+    || /^\s*\|\s*:?-{3,}:?\s*\|\s*$/.test(line);
+}
+
+function splitTableCells(line) {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  const cells = [];
+  let current = "";
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
+      current += "|";
+      i += 1;
+    } else if (trimmed[i] === "|") {
+      cells.push(current.trim());
+      current = "";
+    } else {
+      current += trimmed[i];
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableAlignments(line) {
+  return splitTableCells(line).map((cell) => {
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    if (left) return "left";
+    return "";
+  });
+}
+
+function parseMarkdownBlocks(markdown) {
   const lines = String(markdown).replace(/\r/g, "").split("\n");
+  const blocks = [];
   let index = 0;
   while (index < lines.length) {
     const line = lines[index];
@@ -176,6 +217,7 @@ function renderMarkdown(container, markdown) {
       index += 1;
       continue;
     }
+    const start = index;
     if (/^\s*```/.test(line)) {
       const codeLines = [];
       index += 1;
@@ -184,57 +226,160 @@ function renderMarkdown(container, markdown) {
         index += 1;
       }
       index += index < lines.length ? 1 : 0;
-      const pre = document.createElement("pre");
-      const code = document.createElement("code");
-      appendText(code, codeLines.join("\n"));
-      pre.appendChild(code);
-      container.appendChild(pre);
+      blocks.push({ kind: "code", code: codeLines.join("\n"), raw: lines.slice(start, index).join("\n") });
       continue;
     }
     const heading = line.match(/^(#{1,6})\s+(.+)$/);
     if (heading) {
-      const element = document.createElement(`h${heading[1].length}`);
-      renderInlineMarkdown(element, heading[2]);
-      container.appendChild(element);
       index += 1;
+      blocks.push({ kind: "heading", level: heading[1].length, text: heading[2], raw: line });
+      continue;
+    }
+    if (line.includes("|") && index + 1 < lines.length && isTableSeparatorLine(lines[index + 1])) {
+      const headers = splitTableCells(line);
+      const alignments = parseTableAlignments(lines[index + 1]);
+      index += 2;
+      const rows = [];
+      while (index < lines.length && lines[index].trim() && lines[index].includes("|")) {
+        rows.push(splitTableCells(lines[index]));
+        index += 1;
+      }
+      blocks.push({ kind: "table", headers, alignments, rows, raw: lines.slice(start, index).join("\n") });
       continue;
     }
     if (/^\s*[-*+]\s+/.test(line) || /^\s*\d+[.)]\s+/.test(line)) {
       const ordered = /^\s*\d+[.)]\s+/.test(line);
-      const list = document.createElement(ordered ? "ol" : "ul");
-      const itemPattern = ordered ? /^\s*\d+[.)]\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/;
+      const itemPattern = ordered ? /^\s*\d+[.)]\s+(.*)$/ : /^\s*[-*+]\s+(.*)$/;
+      const items = [];
       while (index < lines.length) {
         const item = lines[index].match(itemPattern);
         if (!item) break;
-        const listItem = document.createElement("li");
-        renderInlineMarkdown(listItem, item[1]);
-        list.appendChild(listItem);
+        items.push(item[1]);
         index += 1;
       }
-      container.appendChild(list);
+      if (index === start) index += 1;
+      blocks.push({ kind: "list", ordered, items, raw: lines.slice(start, index).join("\n") });
       continue;
     }
     if (/^>\s?/.test(line)) {
-      const quote = document.createElement("blockquote");
+      const quoteLines = [];
       while (index < lines.length && /^>\s?/.test(lines[index])) {
-        const paragraph = document.createElement("p");
-        renderInlineMarkdown(paragraph, lines[index].replace(/^>\s?/, ""));
-        quote.appendChild(paragraph);
+        quoteLines.push(lines[index].replace(/^>\s?/, ""));
         index += 1;
       }
-      container.appendChild(quote);
+      blocks.push({ kind: "blockquote", lines: quoteLines, raw: lines.slice(start, index).join("\n") });
       continue;
     }
-    const paragraph = document.createElement("p");
-    renderInlineMarkdown(paragraph, line);
+    const paraLines = [line];
     index += 1;
-    while (index < lines.length && lines[index].trim() && !/^(#{1,6})\s|^\s*```|^\s*[-*+]\s|^\s*\d+[.)]\s|^>\s?/.test(lines[index])) {
-      paragraph.appendChild(document.createElement("br"));
-      renderInlineMarkdown(paragraph, lines[index]);
+    while (
+      index < lines.length
+      && lines[index].trim()
+      && !/^(#{1,6})\s|^\s*```|^\s*[-*+]\s|^\s*\d+[.)]\s|^>\s?/.test(lines[index])
+      && !(lines[index].includes("|") && index + 1 < lines.length && isTableSeparatorLine(lines[index + 1]))
+    ) {
+      paraLines.push(lines[index]);
       index += 1;
     }
-    container.appendChild(paragraph);
+    blocks.push({ kind: "paragraph", lines: paraLines, raw: lines.slice(start, index).join("\n") });
   }
+  return blocks;
+}
+
+function renderMarkdownBlock(block) {
+  if (block.kind === "code") {
+    const pre = document.createElement("pre");
+    const code = document.createElement("code");
+    appendText(code, block.code);
+    pre.appendChild(code);
+    return pre;
+  }
+  if (block.kind === "heading") {
+    const element = document.createElement(`h${block.level}`);
+    renderInlineMarkdown(element, block.text);
+    return element;
+  }
+  if (block.kind === "table") {
+    const wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+    const table = document.createElement("table");
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    block.headers.forEach((cellText, colIdx) => {
+      const th = document.createElement("th");
+      if (block.alignments[colIdx]) th.style.textAlign = block.alignments[colIdx];
+      renderInlineMarkdown(th, cellText);
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    if (block.rows.length > 0) {
+      const tbody = document.createElement("tbody");
+      for (const row of block.rows) {
+        const tr = document.createElement("tr");
+        const colCount = Math.max(block.headers.length, row.length);
+        for (let colIdx = 0; colIdx < colCount; colIdx += 1) {
+          const td = document.createElement("td");
+          if (block.alignments[colIdx]) td.style.textAlign = block.alignments[colIdx];
+          renderInlineMarkdown(td, row[colIdx] ?? "");
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+    }
+    wrap.appendChild(table);
+    return wrap;
+  }
+  if (block.kind === "list") {
+    const list = document.createElement(block.ordered ? "ol" : "ul");
+    for (const itemText of block.items) {
+      const listItem = document.createElement("li");
+      renderInlineMarkdown(listItem, itemText);
+      list.appendChild(listItem);
+    }
+    return list;
+  }
+  if (block.kind === "blockquote") {
+    const quote = document.createElement("blockquote");
+    for (const quoteLine of block.lines) {
+      const paragraph = document.createElement("p");
+      renderInlineMarkdown(paragraph, quoteLine);
+      quote.appendChild(paragraph);
+    }
+    return quote;
+  }
+  const paragraph = document.createElement("p");
+  block.lines.forEach((paraLine, idx) => {
+    if (idx > 0) paragraph.appendChild(document.createElement("br"));
+    renderInlineMarkdown(paragraph, paraLine);
+  });
+  return paragraph;
+}
+
+function patchStreamMarkdown(container, markdown) {
+  const blocks = parseMarkdownBlocks(markdown);
+  const existing = Array.isArray(container._renderedBlocks) ? container._renderedBlocks : [];
+  let common = 0;
+  while (common < existing.length && common < blocks.length && existing[common].raw === blocks[common].raw) {
+    common += 1;
+  }
+  for (let i = existing.length - 1; i >= common; i -= 1) {
+    existing[i].node.remove();
+  }
+  existing.length = common;
+  for (let i = common; i < blocks.length; i += 1) {
+    const node = renderMarkdownBlock(blocks[i]);
+    container.appendChild(node);
+    existing.push({ raw: blocks[i].raw, node });
+  }
+  container._renderedBlocks = existing;
+}
+
+function renderMarkdown(container, markdown) {
+  container.textContent = "";
+  container._renderedBlocks = [];
+  patchStreamMarkdown(container, markdown);
 }
 
 function displayFilename(value) {
@@ -273,6 +418,30 @@ function stripCitationMarkers(text, citationNumbers) {
     const num = Number(rawNum);
     return citationNumbers.has(num) ? "" : match;
   });
+}
+
+function sanitizeStreamingMarkdown(text, citationNumbers) {
+  let clean = stripCitationMarkers(text, citationNumbers);
+  if (!clean) return "";
+  // 暂隐末尾未闭合的引用编号前缀（如 "["、"[1"、"[12"）
+  clean = clean.replace(/\[\d*$/, "");
+  // 若当前不在未闭合的围栏代码块内，剥离末尾悬空的未闭合行内标记（如 "**"、"*"、"`"）
+  const fenceCount = (clean.match(/^\s*```/gm) || []).length;
+  if (fenceCount % 2 === 0) {
+    const lastNewline = clean.lastIndexOf("\n");
+    const prefix = lastNewline >= 0 ? clean.slice(0, lastNewline + 1) : "";
+    let tail = lastNewline >= 0 ? clean.slice(lastNewline + 1) : clean;
+    if ((tail.match(/\*\*/g) || []).length % 2 === 1 && tail.endsWith("**")) {
+      tail = tail.slice(0, -2);
+    } else if ((tail.match(/(?<!\*)\*(?!\*)/g) || []).length % 2 === 1 && tail.endsWith("*")) {
+      tail = tail.slice(0, -1);
+    }
+    if ((tail.match(/`/g) || []).length % 2 === 1 && tail.endsWith("`")) {
+      tail = tail.slice(0, -1);
+    }
+    clean = prefix + tail;
+  }
+  return clean;
 }
 
 function dedupeCitations(citations) {
@@ -395,26 +564,168 @@ function renderImages(parent, images) {
   }
 }
 
-function renderResponse(content, response) {
+async function postFeedback(payload) {
+  const response = await fetch("/feedback", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error("feedback_request_failed");
+  }
+  return response.json();
+}
+
+function renderFeedbackControls(content, tools, context) {
+  let activeRating = null;
+  let submitting = false;
+
+  const upButton = document.createElement("button");
+  upButton.type = "button";
+  upButton.className = "text-button feedback-button";
+  upButton.dataset.feedback = "up";
+  upButton.setAttribute("aria-pressed", "false");
+  appendText(upButton, "👍 有帮助");
+
+  const downButton = document.createElement("button");
+  downButton.type = "button";
+  downButton.className = "text-button feedback-button";
+  downButton.dataset.feedback = "down";
+  downButton.setAttribute("aria-pressed", "false");
+  appendText(downButton, "👎 待改进");
+
+  const feedbackNote = document.createElement("span");
+  feedbackNote.className = "feedback-note";
+  feedbackNote.hidden = true;
+
+  const panel = document.createElement("form");
+  panel.className = "feedback-panel";
+  panel.hidden = true;
+
+  const textarea = document.createElement("textarea");
+  textarea.className = "feedback-input";
+  textarea.rows = 2;
+  textarea.maxLength = 500;
+  textarea.placeholder = "可补充具体问题，如：信息缺失、引用页码不准、答非所问等…";
+
+  const actions = document.createElement("div");
+  actions.className = "feedback-panel-actions";
+  const submitBtn = document.createElement("button");
+  submitBtn.type = "submit";
+  submitBtn.className = "feedback-submit-button";
+  appendText(submitBtn, "提交反馈");
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "text-button";
+  appendText(cancelBtn, "收起");
+  actions.append(submitBtn, cancelBtn);
+  panel.append(textarea, actions);
+
+  function syncButtonState() {
+    upButton.classList.toggle("is-active", activeRating === "up");
+    upButton.setAttribute("aria-pressed", String(activeRating === "up"));
+    downButton.classList.toggle("is-active", activeRating === "down");
+    downButton.setAttribute("aria-pressed", String(activeRating === "down"));
+  }
+
+  function setBusy(busy) {
+    submitting = busy;
+    upButton.disabled = busy;
+    downButton.disabled = busy;
+    submitBtn.disabled = busy;
+  }
+
+  async function sendFeedback(rating, comment = null) {
+    setBusy(true);
+    try {
+      await postFeedback({
+        record_id: context.recordId || null,
+        question: context.question,
+        answer: context.answer,
+        status: context.status,
+        rating,
+        comment,
+        citations: context.citations,
+      });
+      activeRating = rating;
+      syncButtonState();
+      panel.hidden = true;
+      feedbackNote.textContent = rating === "up"
+        ? "已收到反馈，感谢支持"
+        : (comment ? "已提交待改进反馈（含补充意见）" : "已提交待改进反馈");
+      feedbackNote.hidden = false;
+    } catch {
+      feedbackNote.textContent = "反馈提交失败，请稍后重试";
+      feedbackNote.hidden = false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  upButton.addEventListener("click", () => {
+    if (submitting) return;
+    sendFeedback("up");
+  });
+
+  downButton.addEventListener("click", () => {
+    if (submitting) return;
+    if (!panel.hidden) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    textarea.focus();
+  });
+
+  cancelBtn.addEventListener("click", () => {
+    panel.hidden = true;
+  });
+
+  panel.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (submitting) return;
+    const comment = textarea.value.trim() || null;
+    sendFeedback("down", comment);
+  });
+
+  tools.append(upButton, downButton, feedbackNote);
+  return panel;
+}
+
+function renderResponse(content, response, options = {}) {
   if (!response || !["answered", "insufficient_evidence"].includes(response.status) || typeof response.answer !== "string") {
     throw new Error("invalid_answer_response");
   }
-  if (response.status === "insufficient_evidence") {
-    const note = document.createElement("p");
-    note.className = "insufficient-note";
-    appendText(note, "证据不足 · 建议补充机型、材料或具体现象");
-    content.appendChild(note);
-  }
+  const { existingAnswerEl = null, lastRenderedMarkdown = null, question = "" } = options;
   const citationNums = new Set(
     Array.isArray(response.citations)
       ? response.citations.map((item) => item?.n).filter(Number.isSafeInteger)
       : [],
   );
   const cleanAnswer = stripCitationMarkers(response.answer, citationNums);
-  const answer = document.createElement("div");
-  answer.className = "answer-text";
-  renderMarkdown(answer, cleanAnswer);
-  content.appendChild(answer);
+  if (response.status === "insufficient_evidence") {
+    const note = document.createElement("p");
+    note.className = "insufficient-note";
+    appendText(note, "证据不足 · 建议补充机型、材料或具体现象");
+    if (existingAnswerEl && existingAnswerEl.parentNode === content) {
+      content.insertBefore(note, existingAnswerEl);
+    } else {
+      content.appendChild(note);
+    }
+  }
+  if (existingAnswerEl && existingAnswerEl.parentNode === content) {
+    if (cleanAnswer !== lastRenderedMarkdown) {
+      patchStreamMarkdown(existingAnswerEl, cleanAnswer);
+    }
+  } else {
+    const answer = document.createElement("div");
+    answer.className = "answer-text";
+    renderMarkdown(answer, cleanAnswer);
+    content.appendChild(answer);
+  }
   renderCitations(content, response.citations);
   renderImages(content, response.images);
 
@@ -434,6 +745,13 @@ function renderResponse(content, response) {
     }
   });
   tools.appendChild(copyButton);
+  const feedbackPanel = renderFeedbackControls(content, tools, {
+    recordId: response.record_id || null,
+    question,
+    answer: cleanAnswer,
+    status: response.status,
+    citations: Array.isArray(response.citations) ? response.citations : [],
+  });
   const usage = response.token_usage;
   if (usage && Number.isSafeInteger(usage.total_tokens) && usage.total_tokens >= 0) {
     const usageBadge = document.createElement("span");
@@ -445,6 +763,7 @@ function renderResponse(content, response) {
     tools.appendChild(usageBadge);
   }
   content.appendChild(tools);
+  content.appendChild(feedbackPanel);
 }
 
 function errorMessage(status, code) {
@@ -582,6 +901,14 @@ function createProcessPanel(parent) {
     details.open = false;
   }
 
+  function stop(message) {
+    details.dataset.state = "stopped";
+    summaryText.textContent = "已停止生成";
+    summaryHint.textContent = "查看过程";
+    upsertStep("stopped", message || "已停止本次生成。", "stopped");
+    details.open = false;
+  }
+
   function fail(message) {
     details.dataset.state = "error";
     summaryText.textContent = "处理中断";
@@ -590,7 +917,7 @@ function createProcessPanel(parent) {
     details.open = false;
   }
 
-  return { details, handleProgress, complete, fail };
+  return { details, handleProgress, complete, stop, fail };
 }
 
 async function consumeSseStream(response, onEvent) {
@@ -675,9 +1002,31 @@ async function submitQuestion(event) {
     }
     let finalPayload = null;
     let streamError = null;
-    let streamPreview = null;
+    let streamAnswerEl = null;
     let rawStreamText = "";
+    let lastRenderedMarkdown = "";
+    let renderScheduled = false;
     const sourceNumbers = new Set();
+
+    function flushStreamMarkdown() {
+      renderScheduled = false;
+      if (!rawStreamText) return;
+      const shouldFollow = isNearBottom();
+      if (!streamAnswerEl) {
+        streamAnswerEl = document.createElement("div");
+        streamAnswerEl.className = "answer-text";
+        assistantMessage.content.appendChild(streamAnswerEl);
+      }
+      const nextMarkdown = sanitizeStreamingMarkdown(rawStreamText, sourceNumbers);
+      if (nextMarkdown !== lastRenderedMarkdown) {
+        patchStreamMarkdown(streamAnswerEl, nextMarkdown);
+        lastRenderedMarkdown = nextMarkdown;
+      }
+      if (shouldFollow) {
+        messageList.lastElementChild?.scrollIntoView({ block: "end", behavior: "auto" });
+      }
+    }
+
     await consumeSseStream(response, (eventName, payload) => {
       if (eventName === "progress") {
         processPanel.handleProgress(payload);
@@ -688,30 +1037,35 @@ async function submitQuestion(event) {
           }
         } else if (payload?.step === "generate_start") setStatus("正在生成回答…", "working");
       } else if (eventName === "delta" && typeof payload?.delta === "string" && payload.delta) {
-        if (!streamPreview) {
-          streamPreview = document.createElement("div");
-          streamPreview.className = "answer-text stream-preview";
-          assistantMessage.content.appendChild(streamPreview);
-        }
         rawStreamText += payload.delta;
-        streamPreview.textContent = stripCitationMarkers(rawStreamText, sourceNumbers);
-        messageList.lastElementChild?.scrollIntoView({ block: "end", behavior: "auto" });
+        if (!renderScheduled) {
+          renderScheduled = true;
+          window.requestAnimationFrame(flushStreamMarkdown);
+        }
       } else if (eventName === "result") {
         finalPayload = payload;
       } else if (eventName === "error") {
         streamError = payload;
       }
     });
-    if (streamPreview) streamPreview.remove();
+    if (renderScheduled) flushStreamMarkdown();
     if (streamError) {
+      if (streamAnswerEl) streamAnswerEl.remove();
       throw Object.assign(new Error("answer_request_failed"), {
         status: streamError.status || 500,
         code: streamError.error || "",
       });
     }
-    if (!finalPayload) throw new Error("invalid_answer_response");
+    if (!finalPayload) {
+      if (streamAnswerEl) streamAnswerEl.remove();
+      throw new Error("invalid_answer_response");
+    }
     processPanel.complete();
-    renderResponse(assistantMessage.content, finalPayload);
+    renderResponse(assistantMessage.content, finalPayload, {
+      existingAnswerEl: streamAnswerEl,
+      lastRenderedMarkdown,
+      question,
+    });
     conversationHistory.push(
       { role: "user", content: question },
       { role: "assistant", content: String(finalPayload.answer || "").slice(0, 800) },
@@ -719,18 +1073,29 @@ async function submitQuestion(event) {
     updateContextIndicator();
     setStatus("");
   } catch (error) {
+    const isUserStop = error.name === "AbortError" && abortedByUser;
     const message = error.name === "AbortError"
-      ? (abortedByUser
+      ? (isUserStop
         ? "已停止本次生成。"
         : `等待 ${Math.round(requestTimeoutMs / 1000)} 秒仍未收到结果，请稍后重试。`)
       : errorMessage(error.status, error.code);
-    processPanel.fail(message);
-    const errorNote = document.createElement("p");
-    errorNote.className = "request-error";
-    appendText(errorNote, message);
-    assistantMessage.content.appendChild(errorNote);
-    setStatus(message, abortedByUser ? "" : "error");
+    if (isUserStop) {
+      processPanel.stop(message);
+      const stopNote = document.createElement("p");
+      stopNote.className = "request-stopped";
+      appendText(stopNote, message);
+      assistantMessage.content.appendChild(stopNote);
+      setStatus(message);
+    } else {
+      processPanel.fail(message);
+      const errorNote = document.createElement("p");
+      errorNote.className = "request-error";
+      appendText(errorNote, message);
+      assistantMessage.content.appendChild(errorNote);
+      setStatus(message, "error");
+    }
   } finally {
+    const shouldFollow = isNearBottom();
     window.clearTimeout(timeoutId);
     activeAbortController = null;
     abortedByUser = false;
@@ -738,7 +1103,9 @@ async function submitQuestion(event) {
     sendButton.disabled = false;
     if (stopButton) stopButton.hidden = true;
     questionInput.focus();
-    messageList.lastElementChild?.scrollIntoView({ block: "end", behavior: "smooth" });
+    if (shouldFollow) {
+      messageList.lastElementChild?.scrollIntoView({ block: "end", behavior: "smooth" });
+    }
   }
 }
 

@@ -21,17 +21,14 @@ flowchart TD
     N6["混合向量化与入库发布\nscripts/index_chunks.py\nsrc/qy_rag/retrieval/qdrant_store.py"]
     N7["活跃文档退役同步\nscripts/sync_active_documents.py"]
 
-    subgraph INFRA_OFF["外部存储与常驻服务（线上主链）"]
-        PG_OFF[("PostgreSQL 127.0.0.1:5432\nqy_rag.document_versions / processing_runs\nchunks / chunk_versions / assets\nqdrant_sync / index_publications")]
+    subgraph INFRA_OFF["外部存储与常驻服务（唯一存储底座）"]
+        PG_OFF[("PostgreSQL 127.0.0.1:5432\nqy_rag.document_versions / processing_runs\nchunks / chunk_versions / assets\nqdrant_sync / index_publications\nembedding_checkpoints")]
         QD_OFF[("Qdrant 127.0.0.1:6333\nqy_rag_chunks_v1\ndense + langchain-sparse")]
         MS_OFF[("常驻模型服务 127.0.0.1:8001\nscripts/run_model_server.py\nPOST /embed")]
-        CKPT_OFF[("SQLite 断点库\ndata/processed/embedding_checkpoints.sqlite3\nembedding_checkpoints")]
         FS_OFF[("本地数据与资产目录\ndata/source_documents/ · interim/ · cleaned/\ndata/assets/ · processed/")]
     end
 
-    subgraph LOCAL_OFF["本地模式分支（无 PG / 无常驻服务）"]
-        SQLITE_OFF[("本地 SQLite 状态库\ndata/processed/ingestion_state.sqlite3\nchunks / failures / index_publications")]
-        PSTORE_OFF[("本地父块存储\ndata/parent_store/")]
+    subgraph LOCAL_OFF["进程内推理降级（无常驻模型服务时）"]
         BGE_LOCAL["进程内 BGE-M3\nsrc/qy_rag/embedding/bge_m3.py"]
     end
 
@@ -55,14 +52,11 @@ flowchart TD
     N4 -. "写 data/assets/<doc_id>/ & assets.jsonl" .-> FS_OFF
     N5 -. "写 processed/*_{parents,chunks}.jsonl" .-> FS_OFF
     N5 -. "postgres.py:PostgresIngestionStateStore.save_parent() / save_chunk() / save_assets()" .-> PG_OFF
-    N5 -. "本地分支: ingestion_state.py:IngestionStateStore" .-> SQLITE_OFF
     N6 -. "bge_m3.py:_RemoteModelServerEmbeddings.embed_documents()" .-> MS_OFF
-    N6 -. "本地分支: bge_m3.py:_LocalSentenceTransformerEmbeddings" .-> BGE_LOCAL
-    N6 -. "embedding_checkpoints.py:EmbeddingCheckpointStore.save_many()" .-> CKPT_OFF
+    N6 -. "本地降级: bge_m3.py:_LocalSentenceTransformerEmbeddings" .-> BGE_LOCAL
+    N6 -. "postgres.py:PostgresEmbeddingCheckpointStore.save_many()" .-> PG_OFF
     N6 -. "PointStruct(id, vector, payload) -> upsert" .-> QD_OFF
     N6 -. "postgres.py:PostgresIngestionStateStore.publish_indexed_document_version()" .-> PG_OFF
-    N6 -. "本地分支: ingestion_state.py:IngestionStateStore.publish_index_scope()" .-> SQLITE_OFF
-    N6 -. "本地分支: retriever.py:save_parents()" .-> PSTORE_OFF
     N7 -. "postgres.py:PostgresIngestionStateStore.retire_missing_publications()" .-> PG_OFF
     N7 -. "scripts/cleanup_stale_qdrant_points.py" .-> QD_OFF
 ```
@@ -89,9 +83,7 @@ flowchart TD
         LLM_ON[("OpenAI 兼容 LLM API\nQY_RAG_ANSWER_API_URL\nChat Completions")]
     end
 
-    subgraph LOCAL_ON["本地模式与降级分支"]
-        SQLITE_ON[("本地 SQLite 快照\ndata/processed/ingestion_state.sqlite3\nindex_publications")]
-        PSTORE_ON[("本地父块存储\ndata/parent_store/")]
+    subgraph LOCAL_ON["进程内推理降级（无常驻模型服务时）"]
         LOCAL_M["进程内模型与 MMR 降级\nsrc/qy_rag/embedding/bge_m3.py\nsrc/qy_rag/retrieval/reranker.py"]
     end
 
@@ -107,13 +99,11 @@ flowchart TD
 
     Q2 -. "history 非空 -> rewrite_question()" .-> LLM_ON
     Q3 -. "active_releases.py:load_active_index_scopes()" .-> PG_ON
-    Q3 -. "本地分支: ingestion_state.py:read_local_index_scopes()" .-> SQLITE_ON
     Q3 -. "POST /embed (dense_vec)" .-> MS_ON
     Q3 -. "retriever.py:EvidenceRetriever._hybrid_rrf_matches() -> query_batch_points" .-> QD_ON
     Q4 -. "model_matching.py:filter_conflicting_model_candidates() -> POST /rerank" .-> MS_ON
-    Q4 -. "本地分支: reranker.py:CrossEncoderReranker / retriever.py:_mmr_select()" .-> LOCAL_M
+    Q4 -. "本地降级: reranker.py:CrossEncoderReranker / retriever.py:_mmr_select()" .-> LOCAL_M
     Q5 -. "postgres.py:load_retrieval_parents()" .-> PG_ON
-    Q5 -. "本地分支: retriever.py:_LocalJsonDocStore.mget()" .-> PSTORE_ON
     Q5 -. "retriever.py:EvidenceRetriever._batch_window_children() -> scroll" .-> QD_ON
     Q5 -. "asset_manifest.py:load_document_assets()" .-> ASSETS_ON
     Q6 -. "graph.py:prepare_answer() 通过 -> Chat Completions" .-> LLM_ON

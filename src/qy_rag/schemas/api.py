@@ -67,6 +67,7 @@ class AnswerRequest(EvidenceRequest):
     """问答接口沿用统一检索请求字段，并支持可选多轮历史。"""
 
     history: list[ChatHistoryTurn] = Field(default_factory=list, max_length=12)
+    include_evidence_snapshot: bool = False
 
 
 class EvidenceImage(BaseModel):
@@ -297,6 +298,8 @@ class AnswerResponse(BaseModel):
     images: list[AnswerImage] = Field(default_factory=list)
     rewritten_question: str | None = None
     token_usage: TokenUsage | None = None
+    retrieved_contexts: list[str] | None = None
+    record_id: str | None = None
 
 
 class ApiError(BaseModel):

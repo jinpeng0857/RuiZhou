@@ -57,12 +57,15 @@ def _selected_citations(draft: AnswerDraft, evidence: EvidenceBundle) -> list[Ev
     return [citations_by_number[marker] for marker in answer_markers]
 
 
+DEFAULT_MAX_SELECTED_IMAGES = 3
+
+
 def _selected_images(
     draft: AnswerDraft,
     evidence: EvidenceBundle,
     citations: list[EvidenceCitation] | None = None,
     *,
-    max_images: int | None = None,
+    max_images: int | None = DEFAULT_MAX_SELECTED_IMAGES,
 ) -> list[EvidenceImage]:
     """按正文引用顺序返回正式关联的全部图片，合并同一实例的引用编号。"""
     from qy_rag.agent.graph import associated_images_for_citation
@@ -98,21 +101,9 @@ def _selected_images(
         if not added:
             break
         round_idx += 1
-    pages_with_local_images = {
-        (image.doc_id, image.page_no)
-        for image in ordered_images
-        if image.render_method != "pymupdf_page"
-    }
-    if not pages_with_local_images:
-        filtered = ordered_images
-    else:
-        filtered = [
-            image for image in ordered_images
-            if not (
-                image.render_method == "pymupdf_page"
-                and (image.doc_id, image.page_no) in pages_with_local_images
-            )
-        ]
+    from qy_rag.retrieval.retriever import filter_page_render_images
+
+    filtered = filter_page_render_images(ordered_images)
     if max_images is not None and max_images >= 0:
         return filtered[:max_images]
     return filtered
@@ -130,19 +121,22 @@ def _fallback_source_name(*values: object) -> str | None:
 
 def _readable_citations(citations: list[EvidenceCitation]) -> list[AnswerCitation]:
     """构造只包含可核对文档位置的问答来源。"""
-    from qy_rag.agent.graph import matched_source_record
+    from qy_rag.agent.graph import extract_real_section_path, matched_source_record
 
     readable = []
     for citation in citations:
         source = matched_source_record(citation) or {}
+        pdf_name = (
+            source_pdf_name(source.get("source_path"))
+            or source_pdf_name(citation.source)
+            or source_pdf_name(source.get("source_pdf_name"))
+            or _fallback_source_name(source.get("source_path"), citation.source, source.get("source_pdf_name"))
+        )
         readable.append(AnswerCitation(
             n=citation.n,
-            source_pdf_name=(source_pdf_name(source.get("source_path"))
-                             or source_pdf_name(citation.source)
-                             or source_pdf_name(source.get("source_pdf_name"))
-                             or _fallback_source_name(source.get("source_path"), citation.source, source.get("source_pdf_name"))),
+            source_pdf_name=pdf_name,
             page_numbers=citation.page_numbers,
-            section_path=[title for title in source.get("heading_path") or [] if title.strip()],
+            section_path=extract_real_section_path(source, pdf_name=pdf_name),
         ))
     return readable
 
@@ -203,6 +197,57 @@ def _public_search_response(evidence: EvidenceBundle) -> dict[str, Any]:
         ],
         "citations": citations,
     }
+
+
+def _snapshot_text_piece(value: object) -> str:
+    """从快照条目（字符串或含 content 的字典）中提取纯文本。"""
+    if isinstance(value, dict):
+        return str(value.get("content") or "").strip()
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def _format_evidence_snapshot_contexts(snapshot: dict[str, Any]) -> list[str]:
+    """将与 LLM 输入一致的证据快照格式化为带 [citation_number] 编号与来源头的评测文本列表。"""
+    cit_by_n = {
+        c.get("n"): c
+        for c in (snapshot.get("citations") or [])
+        if isinstance(c, dict) and c.get("n") is not None
+    }
+    contexts: list[str] = []
+    for idx, entry in enumerate(snapshot.get("evidence_windows") or [], 1):
+        if not isinstance(entry, dict):
+            continue
+        number = entry.get("citation_number") or entry.get("rank") or idx
+        quoteable = _snapshot_text_piece(entry.get("quoteable_source"))
+        bg_parts = [
+            text
+            for item in (entry.get("background_context") or [])
+            if (text := _snapshot_text_piece(item))
+        ]
+        parts: list[str] = []
+        if quoteable:
+            parts.append(quoteable)
+        if bg_parts:
+            parts.append("[背景上下文]\n" + "\n".join(bg_parts))
+        if not parts:
+            image_titles = [
+                str(img.get("figure_title") or img.get("asset_ref") or "").strip()
+                for img in (entry.get("images") or [])
+                if isinstance(img, dict)
+            ]
+            image_titles = [t for t in image_titles if t]
+            if not image_titles:
+                continue
+            parts.append("[关联图片] " + "；".join(image_titles))
+        cit = cit_by_n.get(number) or {}
+        title = cit.get("source_pdf_name") or ""
+        pages = cit.get("page_numbers") or []
+        page_text = f" 第 {', '.join(str(p) for p in pages)} 页" if pages else ""
+        header = f"[{number}] 《{title}》{page_text}".strip() if title else f"[{number}]"
+        contexts.append(f"{header}\n" + "\n\n".join(parts))
+    return contexts
 
 
 def _retrieval_unavailable() -> HTTPException:

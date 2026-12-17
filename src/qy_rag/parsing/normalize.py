@@ -1,29 +1,23 @@
-"""双解析器结果标准化。
-把 OpenDataLoader JSON 与 MinerU 的结构／表格转换成统一 DocumentRecord。
-处理坐标转换、表格行列跨度、图片裁剪、圈号字体映射和来源 ID。
-
-"""
-
+"""双解析器结果标准化：将 OpenDataLoader 与 MinerU 输出转为统一 DocumentRecord。"""
 from __future__ import annotations
 
 from html.parser import HTMLParser
 import json
 import math
+from pathlib import Path
 import re
 import subprocess
-import zipfile
-from pathlib import Path
 from typing import Any
+import zipfile
 
+from qy_rag.parsing.pymupdf_pages import extract_pdf_pages
 from qy_rag.schemas.document import (
-    CellImageRecord, DocumentRecord, LayoutBlockRecord, SectionRecord,
-    TableCellRecord, TableRecord, FigureRecord,
+    CellImageRecord, DocumentRecord, FigureRecord, LayoutBlockRecord, SectionRecord,
+    TableCellRecord, TableRecord,
 )
 from qy_rag.storage.stage_cache import file_sha256
-from qy_rag.parsing.pymupdf_pages import extract_pdf_pages
-from qy_rag.parsing.symbols import pdf_page_symbol_maps, resolve_symbols
 
-
+_WINGDINGS = {"\uf081": "①", "\uf082": "②"}
 MAX_TABLE_SPAN = 256
 MAX_TABLE_GRID_SLOTS = 100_000
 MAX_ZIP_MEMBERS = 100_000
@@ -31,116 +25,117 @@ MAX_ZIP_MEMBER_UNCOMPRESSED_BYTES = 1024 ** 3
 MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 4 * 1024 ** 3
 _EXPLICIT_FIGURE_REFERENCE = re.compile(r"(?:见下图|如下图|如图|见图)")
 
+
 class ParserError(RuntimeError):
-    """解析引擎执行、输出格式或文件操作异常时使用的统一异常类型。
-    """
-    pass
+    """解析引擎执行、输出格式或文件操作异常时使用的统一异常类型。"""
+
+
+def pdf_page_symbol_maps(pdf_path: str | Path) -> dict[int, dict[str, str]]:
+    """逐页读取 PDF 字体跨度，仅对 Wingdings 私有区字符建立圈号映射。"""
+    import pymupdf
+    result: dict[int, dict[str, str]] = {}
+    with pymupdf.open(pdf_path) as pdf:
+        for number, page in enumerate(pdf, 1):
+            fonts_by_char: dict[str, set[str]] = {}
+            for block in page.get_text("dict").get("blocks", []):
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        font = str(span.get("font", "")).lower()
+                        for ch in span.get("text", ""):
+                            if ch in _WINGDINGS:
+                                fonts_by_char.setdefault(ch, set()).add(font)
+            verified = {c: _WINGDINGS[c] for c, f in fonts_by_char.items() if f and all("wingdings" in x for x in f)}
+            if verified:
+                result[number] = verified
+    return result
+
+
+def resolve_symbols(text: str, page_number: int, symbols: dict[int, dict[str, str]]) -> str:
+    """按当前页验证映射替换字符。"""
+    for orig, repl in symbols.get(page_number, {}).items():
+        text = text.replace(orig, repl)
+    return text
 
 
 def _digest(pdf: Path) -> str:
-    """返回 PDF 全量 SHA-256 的前 16 位作为缓存目录名。"""
     return file_sha256(pdf)[:16]
 
 
 def _run(command: list[str], *, env: dict[str, str] | None = None, timeout: int = 3600) -> None:
-    """运行外部本地命令；捕获超时、退出码及错误尾部并转为 ParserError。
-    """
     if not command:
-        raise ParserError('Parser command cannot be empty')
+        raise ParserError("Parser command cannot be empty")
     try:
-        proc = subprocess.run(command, capture_output=True, text=True, encoding='utf-8',
-                              errors='replace', timeout=timeout, env=env, check=False)
+        proc = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, env=env, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ParserError(
-            f"Cannot execute {Path(command[0]).name} ({type(exc).__name__})"
-        ) from exc
+        raise ParserError(f"Cannot execute {Path(command[0]).name} ({type(exc).__name__})") from exc
     if proc.returncode:
         raise ParserError(f"{Path(command[0]).name} returned exit code {proc.returncode}")
 
 
 def _load_json(path: Path) -> dict[str, Any]:
-    """从 UTF-8 文件读取 JSON，要求根节点是对象，避免后续字段访问异常。
-    """
     try:
-        value = json.loads(path.read_text(encoding='utf-8'))
+        value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ParserError(f'Cannot read parser JSON ({type(exc).__name__})') from exc
+        raise ParserError(f"Cannot read parser JSON ({type(exc).__name__})") from exc
     if not isinstance(value, dict):
-        raise ParserError('Expected parser JSON object')
+        raise ParserError("Expected parser JSON object")
     return value
 
 
 def _bbox(value: Any) -> list[float] | None:
-    """统一接收左上角坐标；拒绝非有限、倒置、退化矩形。"""
     if isinstance(value, dict):
         try:
-            value = [value[key] for key in ('left', 'top', 'right', 'bottom')]
+            value = [value[k] for k in ("left", "top", "right", "bottom")]
         except KeyError:
             return None
-    if not isinstance(value, (list, tuple)) or len(value) != 4:
-        return None
-    if any(isinstance(v, bool) for v in value):
+    if not isinstance(value, (list, tuple)) or len(value) != 4 or any(isinstance(v, bool) for v in value):
         return None
     try:
         coords = [float(v) for v in value]
     except (TypeError, ValueError, OverflowError):
         return None
-    x0, y0, x1, y1 = coords
-    if not all(math.isfinite(v) for v in coords) or x0 >= x1 or y0 >= y1:
+    if not all(math.isfinite(v) for v in coords) or coords[0] >= coords[2] or coords[1] >= coords[3]:
         return None
     return coords
 
 
 def _parser_integer(value: Any, field: str) -> int:
-    """把解析器的整数值转换失败统一成可回退的 ParserError。"""
     try:
         return int(value)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ParserError(f'Invalid parser integer field {field}: {value!r}') from exc
+        raise ParserError(f"Invalid parser integer field {field}: {value!r}") from exc
 
 
-def _bbox_inside_page(bbox: list[float], width: float, height: float) -> bool:
-    return (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0
-            and bbox[0] >= 0 and bbox[1] >= 0
-            and bbox[2] <= width and bbox[3] <= height)
+def _bbox_inside_page(bbox: list[float], w: float, h: float) -> bool:
+    return math.isfinite(w) and math.isfinite(h) and w > 0 and h > 0 and 0 <= bbox[0] and 0 <= bbox[1] and bbox[2] <= w and bbox[3] <= h
 
 
 def _record_bbox_warning(record: DocumentRecord, engine: str, page: int, element: str,
                          raw_bbox: Any, normalized_bbox: list[float] | None) -> None:
     if raw_bbox is not None and normalized_bbox is None:
-        record.warnings.append(f'{engine} {element} on page {page}: invalid bbox')
+        record.warnings.append(f"{engine} {element} on page {page}: invalid bbox")
 
 
 def _finalize_record(record: DocumentRecord, engine_label: str,
-                     symbol_maps: dict[int, dict[str, str]],
-                     reading_kinds: set[str]) -> DocumentRecord:
-    for page_index, pdf_page in enumerate(record.pages, start=1):
-        if not pdf_page.block_ids:
-            record.warnings.append(
-                f'{engine_label} page {page_index}: no layout blocks (verify blank page or parsing loss)')
-    _link_explicit_figure_references(record)
-    for page, replacements in symbol_maps.items():
-        record.warnings.append(f'Page {page}: verified font-specific glyph mapping {replacements!r}')
-    record.reading_text = '\n\n'.join(
-        b.text for b in record.layout_blocks if b.kind in reading_kinds and b.text)
+                     symbol_maps: dict[int, dict[str, str]], reading_kinds: set[str]) -> DocumentRecord:
+    for idx, p in enumerate(record.pages, 1):
+        if not p.block_ids:
+            record.warnings.append(f"{engine_label} page {idx}: no layout blocks (verify blank page or parsing loss)")
+    pics_by_page: dict[int, list[LayoutBlockRecord]] = {}
+    for b in record.layout_blocks:
+        if b.kind == "picture" and b.figure_id:
+            pics_by_page.setdefault(b.page_number, []).append(b)
+    for b in record.layout_blocks:
+        if b.kind in {"paragraph", "list_item"} and _EXPLICIT_FIGURE_REFERENCE.search(b.text):
+            following = [p for p in pics_by_page.get(b.page_number, [])
+                         if 0 < p.reading_order - b.reading_order <= 2]
+            if len(following) == 1:
+                b.figure_id = following[0].figure_id
+    for page, repls in symbol_maps.items():
+        record.warnings.append(f"Page {page}: verified font-specific glyph mapping {repls!r}")
+    record.reading_text = "\n\n".join(b.text for b in record.layout_blocks if b.kind in reading_kinds and b.text)
     return record
-
-
-def _link_explicit_figure_references(record: DocumentRecord) -> None:
-    """把紧邻图片前、明确写有看图提示的正文块连到图片 ID。"""
-    pictures_by_page: dict[int, list[LayoutBlockRecord]] = {}
-    for block in record.layout_blocks:
-        if block.kind == "picture" and block.figure_id:
-            pictures_by_page.setdefault(block.page_number, []).append(block)
-    for block in record.layout_blocks:
-        if (block.kind not in {"paragraph", "list_item"}
-                or not _EXPLICIT_FIGURE_REFERENCE.search(block.text)):
-            continue
-        following = [picture for picture in pictures_by_page.get(block.page_number, [])
-                     if picture.reading_order > block.reading_order
-                     and picture.reading_order - block.reading_order <= 2]
-        if len(following) == 1:
-            block.figure_id = following[0].figure_id
 
 
 def _odl_image_nodes(node: dict, inherited_page=1):
@@ -162,666 +157,489 @@ class _ImageTagCounter(HTMLParser):
 
 
 def _all_text(node: Any) -> str:
-    """提取结构节点文本；保留互补字段，避免重复存储造成重复文本。
-
-    content/text/value 是同一位置的候选表示；list items 与 kids
-    可能另有独立内容。仅在文本确实互补时追加，不将结构转成 Python repr。
-    """
     if isinstance(node, str):
         return node
     if isinstance(node, list):
-        return ' '.join(filter(None, (_all_text(item) for item in node))).strip()
+        return " ".join(filter(None, (_all_text(item) for item in node))).strip()
     if not isinstance(node, dict):
-        return ''
-
-    primary = ''
-    for key in ('content', 'text', 'value'):
-        candidate = _all_text(node.get(key))
-        if candidate.strip():
-            primary = candidate.strip()
-            break
-
+        return ""
+    primary = next((c for k in ("content", "text", "value") if (c := _all_text(node.get(k)).strip())), "")
     parts = [primary] if primary else []
-    for key, separator in (('list items', '\n'), ('kids', ' ')):
+    for key, sep in (("list items", "\n"), ("kids", " ")):
         items = node.get(key)
         if not isinstance(items, list):
             continue
-        extra = separator.join(filter(None, (_all_text(item) for item in items))).strip()
+        extra = sep.join(filter(None, (_all_text(i) for i in items))).strip()
         if not extra:
             continue
-        normalized_extra = ' '.join(extra.split())
-        normalized_existing = ' '.join('\n'.join(parts).split())
-        if normalized_extra not in normalized_existing:
-            if normalized_existing not in normalized_extra or not normalized_existing:
-                parts.append(extra)
-            else:
-                parts = [extra]
-    return '\n'.join(parts).strip()
+        ne, nx = " ".join(extra.split()), " ".join("\n".join(parts).split())
+        if ne not in nx:
+            parts = [extra] if (nx and nx in ne) else [*parts, extra]
+    return "\n".join(parts).strip()
 
 
 class _HTMLPlainText(HTMLParser):
-    """在无法生成表格网格时，仅用于保留 HTML 中的人类可读文本。"""
-
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in {'br', 'p', 'tr', 'li'}:
-            self.parts.append('\n')
-        elif tag in {'td', 'th'}:
-            self.parts.append('\t')
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in {"br", "p", "tr", "li"}:
+            self.parts.append("\n")
+        elif tag in {"td", "th"}:
+            self.parts.append("\t")
 
     def handle_data(self, data: str) -> None:
         self.parts.append(data)
 
 
 def _html_plain_text(html: str) -> str:
-    parser = _HTMLPlainText()
-    parser.feed(html)
-    return '\n'.join(
-        line.strip() for line in ''.join(parser.parts).splitlines() if line.strip()
-    )
+    p = _HTMLPlainText()
+    p.feed(html)
+    return "\n".join(line.strip() for line in "".join(p.parts).splitlines() if line.strip())
+
+
+def _bounded_table_span(value: str | None, name: str) -> int:
+    try:
+        span = int(value or 1)
+    except (TypeError, ValueError) as exc:
+        raise ParserError(f"Invalid table {name}: {value!r}") from exc
+    if not 1 <= span <= MAX_TABLE_SPAN:
+        raise ParserError(f"Table {name} exceeds span limit {MAX_TABLE_SPAN}: {span}")
+    return span
 
 
 class _HTMLCells(HTMLParser):
-    """MinerU HTML 表格辅助解析器：按行提取 th/td 内容及 rowspan/colspan。
-    """
     def __init__(self):
-        """初始化 HTML 表格解析状态，例如当前行、单元格内容和跨行列跨度。
-        """
         super().__init__()
         self.rows: list[list[tuple[str, int, int, bool, list[str]]]] = []
-        self.in_cell = False
+        self.in_cell = self.header = False
         self.current: list[str] = []
         self.image_paths: list[str] = []
-        self.colspan = 1
-        self.rowspan = 1
-        self.header = False
+        self.colspan = self.rowspan = 1
         self.table_depth = 0
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """遇到 tr/td/th 时记录行和跨度；遇到换行标签时保留单元格段落分界。
-        """
+    def handle_starttag(self, tag: str, attrs) -> None:
         d = dict(attrs)
-        if tag == 'table':
+        if tag == "table":
             self.table_depth += 1
             if self.table_depth > 1:
-                raise ParserError('Nested HTML table cannot be mapped to a flat cell grid')
-        if tag == 'tr':
+                raise ParserError("Nested HTML table cannot be mapped to a flat cell grid")
+        if tag == "tr":
             self.rows.append([])
-        if tag in {'br', 'p', 'li'} and self.in_cell and self.current:
-            self.current.append('\n')
+        if tag in {"br", "p", "li"} and self.in_cell and self.current:
+            self.current.append("\n")
         if tag == "img" and self.in_cell:
             self.image_paths.append(d.get("src") or "")
-        if tag in {'td', 'th'}:
-            self.image_paths = []
-            self.in_cell = True
-            self.current = []
-            self.colspan = _bounded_table_span(d.get('colspan'), 'colspan')
-            self.rowspan = _bounded_table_span(d.get('rowspan'), 'rowspan')
-            self.header = tag == 'th'
+        if tag in {"td", "th"}:
+            self.image_paths, self.in_cell, self.current = [], True, []
+            self.colspan = _bounded_table_span(d.get("colspan"), "colspan")
+            self.rowspan = _bounded_table_span(d.get("rowspan"), "rowspan")
+            self.header = tag == "th"
 
     def handle_data(self, data: str) -> None:
-        """仅在单元格内部收集原始文本，避免混入表格外部内容。
-        """
         if self.in_cell:
             self.current.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        """结束单元格时保存文字、rowspan、colspan 和表头标记。
-        """
-        if tag == 'table':
+        if tag == "table":
             self.table_depth = max(0, self.table_depth - 1)
-        if tag in {'p', 'li'} and self.in_cell:
-            self.current.append('\n')
-        if tag in {'td', 'th'} and self.in_cell:
+        if tag in {"p", "li"} and self.in_cell:
+            self.current.append("\n")
+        if tag in {"td", "th"} and self.in_cell:
             if not self.rows:
                 self.rows.append([])
-            self.rows[-1].append(('\n'.join(x.strip() for x in ''.join(self.current).splitlines()
-                                             if x.strip()), self.rowspan, self.colspan, self.header, self.image_paths))
+            text = "\n".join(x.strip() for x in "".join(self.current).splitlines() if x.strip())
+            self.rows[-1].append((text, self.rowspan, self.colspan, self.header, self.image_paths))
             self.in_cell = False
 
 
-def _bounded_table_span(value: str | None, name: str) -> int:
-    """Parse a table span and bound the later occupied-grid expansion."""
-    try:
-        span = int(value or 1)
-    except (TypeError, ValueError) as exc:
-        raise ParserError(f'Invalid table {name}: {value!r}') from exc
-    if not 1 <= span <= MAX_TABLE_SPAN:
-        raise ParserError(f'Table {name} exceeds span limit {MAX_TABLE_SPAN}: {span}')
-    return span
-
-
 def _materialize_figure_crops(record: DocumentRecord, pdf: Path, data_dir: Path) -> None:
-    """依照已解析出的图片位置裁剪 PNG；无有效 bbox 就标记待复核，不作视觉猜测。
-        
-    """
     if not record.figures:
         return
     import pymupdf
-    output = data_dir / 'assets' / 'figures' / record.doc_id
-    with pymupdf.open(pdf) as document:
-        for figure in record.figures:
-            if figure.image_path and Path(figure.image_path).is_file():
+    output = data_dir / "assets" / "figures" / record.doc_id
+    with pymupdf.open(pdf) as doc:
+        for fig in record.figures:
+            if fig.image_path and Path(fig.image_path).is_file():
                 continue
-            if not figure.bbox or not 1 <= figure.page_number <= len(document):
-                figure.needs_review = True
+            if not fig.bbox or not 1 <= fig.page_number <= len(doc):
+                fig.needs_review = True
                 continue
-            page = document[figure.page_number - 1]
-            left, top, right, bottom = figure.bbox
-            rectangle = pymupdf.Rect(left, top, right, bottom) & page.rect
-            if rectangle.is_empty or rectangle.width < 2 or rectangle.height < 2:
-                figure.needs_review = True
+            page = doc[fig.page_number - 1]
+            rect = pymupdf.Rect(*fig.bbox) & page.rect
+            if rect.is_empty or rect.width < 2 or rect.height < 2:
+                fig.needs_review = True
                 continue
             try:
                 output.mkdir(parents=True, exist_ok=True)
-                destination = output / f'{figure.figure_id}.png'
-                page.get_pixmap(clip=rectangle, matrix=pymupdf.Matrix(2, 2), alpha=False).save(destination)
-                figure.image_path = str(destination)
+                dest = output / f"{fig.figure_id}.png"
+                page.get_pixmap(clip=rect, matrix=pymupdf.Matrix(2, 2), alpha=False).save(dest)
+                fig.image_path = str(dest)
             except (RuntimeError, OSError, ValueError):
-                figure.needs_review = True
+                fig.needs_review = True
 
 
 def _make_base(pdf: Path, data_dir: Path, doc_id: str) -> DocumentRecord:
-    """生成包含真实页面尺寸、截图与基本来源的 DocumentRecord 基础壳。
-    """
     base = extract_pdf_pages(pdf, data_dir, scale=1.75)
     base.doc_id = doc_id
     import pymupdf
-    with pymupdf.open(pdf) as source:
-        if len(base.pages) != len(source):
-            raise ParserError(
-                f'Page count mismatch for {pdf}: base={len(base.pages)} pdf={len(source)}')
-        for p, page in zip(base.pages, source):
+    with pymupdf.open(pdf) as src:
+        if len(base.pages) != len(src):
+            raise ParserError(f"Page count mismatch for {pdf}: base={len(base.pages)} pdf={len(src)}")
+        for p, page in zip(base.pages, src):
             p.width, p.height = float(page.rect.width), float(page.rect.height)
     return base
 
 
-def _odl_bbox(value: Any, width: float | None,
-              height: float | None) -> list[float] | None:
-    """ODL 左下原点的矩形 [left,bottom,right,top] 转为左上原点。"""
+def _odl_bbox(value: Any, width: float | None, height: float | None) -> list[float] | None:
     if width is None or height is None or not _bbox_inside_page([0, 0, width, height], width, height):
         return None
     if isinstance(value, dict):
         try:
-            value = [value[key] for key in ("left", "bottom", "right", "top")]
+            value = [value[k] for k in ("left", "bottom", "right", "top")]
         except KeyError:
             return None
     raw = _bbox(value)
     if raw is None:
         return None
-    left, bottom, right, top = raw
-    bbox = [left, height - top, right, height - bottom]
+    bbox = [raw[0], height - raw[3], raw[2], height - raw[1]]
     return bbox if _bbox_inside_page(bbox, width, height) else None
 
 
 def normalize_opendataloader(payload: dict[str, Any], pdf: Path, data_dir: Path, doc_id: str) -> DocumentRecord:
-    """遍历 ODL JSON，把标题、正文、表格行列、图片转为统一记录，并修复验证过的圈号。
-
-    参数：payload 为 ODL 原始 JSON；pdf 为原 PDF；data_dir 保存页图；doc_id 标识文档。
-    返回：解析来源为 opendataloader 的 DocumentRecord。
-    注意：这里仅做结构转换，不决定最终采用哪一页。
-    """
+    """将 OpenDataLoader JSON 转为统一 DocumentRecord 并修复验证过的圈号。"""
     try:
         return _normalize_opendataloader(payload, pdf, data_dir, doc_id)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ParserError(f'Invalid OpenDataLoader output ({type(exc).__name__})') from exc
+        raise ParserError(f"Invalid OpenDataLoader output ({type(exc).__name__})") from exc
 
 
-def _build_odl_table(
-    node: dict[str, Any],
-    record: DocumentRecord,
-    *,
-    doc_id: str,
-    page: int,
-    source_ref: str | None,
-    reading_order: int,
-    symbol_maps: dict[int, dict[str, str]],
-) -> TableRecord:
-    table_id = f'{doc_id}_table_{len(record.tables)+1:04d}'
-    page_record = record.pages[page - 1]
-    raw_bbox = node.get('bounding box')
-    table_bbox = _odl_bbox(raw_bbox, page_record.width, page_record.height)
-    _record_bbox_warning(record, 'OpenDataLoader', page, 'table', raw_bbox, table_bbox)
+def _build_odl_table(node: dict[str, Any], record: DocumentRecord, *, doc_id: str, page: int,
+                     source_ref: str | None, reading_order: int, symbol_maps: dict[int, dict[str, str]]) -> TableRecord:
+    table_id = f"{doc_id}_table_{len(record.tables) + 1:04d}"
+    pr = record.pages[page - 1]
+    raw_bbox = node.get("bounding box")
+    tbbox = _odl_bbox(raw_bbox, pr.width, pr.height)
+    _record_bbox_warning(record, "OpenDataLoader", page, "table", raw_bbox, tbbox)
     table = TableRecord(
-        table_id=table_id,
-        page_numbers=[page],
-        num_rows=_parser_integer(node.get('number of rows') or 0, 'OpenDataLoader number of rows'),
-        num_cols=_parser_integer(node.get('number of columns') or 0, 'OpenDataLoader number of columns'),
-        bbox=table_bbox,
-        source_ref=source_ref,
-        reading_order=reading_order,
+        table_id=table_id, page_numbers=[page],
+        num_rows=_parser_integer(node.get("number of rows") or 0, "OpenDataLoader number of rows"),
+        num_cols=_parser_integer(node.get("number of columns") or 0, "OpenDataLoader number of columns"),
+        bbox=tbbox, source_ref=source_ref, reading_order=reading_order,
     )
-    for ri, row in enumerate(node.get('rows') or []):
-        cells = row.get('cells', []) if isinstance(row, dict) else []
-        for ci, cell in enumerate(cells):
+    for ri, row in enumerate(node.get("rows") or []):
+        for ci, cell in enumerate(row.get("cells", []) if isinstance(row, dict) else []):
             if not isinstance(cell, dict):
                 continue
-            r = max(0, _parser_integer(cell.get('row number') or ri + 1, 'OpenDataLoader row number') - 1)
-            c = max(0, _parser_integer(cell.get('column number') or ci + 1, 'OpenDataLoader column number') - 1)
-            value = resolve_symbols(_all_text(cell), page, symbol_maps)
-            raw_cell_bbox = cell.get('bounding box')
-            cell_bbox = _odl_bbox(raw_cell_bbox, page_record.width, page_record.height)
-            _record_bbox_warning(record, 'OpenDataLoader', page, 'table cell', raw_cell_bbox, cell_bbox)
+            r = max(0, _parser_integer(cell.get("row number") or ri + 1, "OpenDataLoader row number") - 1)
+            c = max(0, _parser_integer(cell.get("column number") or ci + 1, "OpenDataLoader column number") - 1)
+            val = resolve_symbols(_all_text(cell), page, symbol_maps)
+            raw_cb = cell.get("bounding box")
+            cb = _odl_bbox(raw_cb, pr.width, pr.height)
+            _record_bbox_warning(record, "OpenDataLoader", page, "table cell", raw_cb, cb)
             table.cells.append(TableCellRecord(
-                cell_id=f'{table_id}_cell_{len(table.cells)+1:04d}',
-                table_id=table_id,
-                page_number=page,
-                row_index=r,
-                column_index=c,
-                row_span=max(1, _parser_integer(cell.get('row span') or 1, 'OpenDataLoader row span')),
-                col_span=max(1, _parser_integer(cell.get('column span') or 1, 'OpenDataLoader column span')),
-                text=value,
-                normalized_text=' '.join(value.split()),
-                bbox=cell_bbox,
-                images=[
-                    CellImageRecord(
-                        source_ref=str(image.get('id', image.get('source') or '')),
-                        image_path=str(image.get('source') or ''),
-                        bbox=_odl_bbox(image.get('bounding box'), page_record.width, page_record.height),
-                    )
-                    for image, _ in _odl_image_nodes(cell, page)
-                ],
-                column_header=(
-                    r == 0 and str(cell.get('pdfua_tag') or '').upper() == 'TH' and bool(value.strip())
-                ),
+                cell_id=f"{table_id}_cell_{len(table.cells) + 1:04d}", table_id=table_id, page_number=page,
+                row_index=r, column_index=c,
+                row_span=max(1, _parser_integer(cell.get("row span") or 1, "OpenDataLoader row span")),
+                col_span=max(1, _parser_integer(cell.get("column span") or 1, "OpenDataLoader column span")),
+                text=val, normalized_text=" ".join(val.split()), bbox=cb,
+                images=[CellImageRecord(source_ref=str(img.get("id", img.get("source") or "")),
+                                        image_path=str(img.get("source") or ""),
+                                        bbox=_odl_bbox(img.get("bounding box"), pr.width, pr.height))
+                        for img, _ in _odl_image_nodes(cell, page)],
+                column_header=(r == 0 and str(cell.get("pdfua_tag") or "").upper() == "TH" and bool(val.strip())),
             ))
     table.num_rows = max(table.num_rows, max((c.row_index + c.row_span for c in table.cells), default=0))
     table.num_cols = max(table.num_cols, max((c.column_index + c.col_span for c in table.cells), default=0))
     return table
 
 
-def _normalize_opendataloader(
-        payload: dict[str, Any], pdf: Path, data_dir: Path, doc_id: str
-) -> DocumentRecord:
+def _normalize_opendataloader(payload: dict[str, Any], pdf: Path, data_dir: Path, doc_id: str) -> DocumentRecord:
     if not isinstance(payload, dict):
-        raise ParserError('OpenDataLoader JSON root must be an object')
-    if not isinstance(payload.get('kids'), list):
-        raise ParserError('OpenDataLoader JSON missing root kids array')
+        raise ParserError("OpenDataLoader JSON root must be an object")
+    if not isinstance(payload.get("kids"), list):
+        raise ParserError("OpenDataLoader JSON missing root kids array")
     record = _make_base(pdf, data_dir, doc_id)
-    # 先从真实 PDF 字体读取可验证的圈号映射，不能把所有私有区字符都当成圈号。
     symbol_maps = pdf_page_symbol_maps(pdf)
-    record.parser = 'opendataloader'
-    record.title = payload.get('title') or pdf.stem
+    record.parser, record.title = "opendataloader", payload.get("title") or pdf.stem
     sections: list[SectionRecord] = []
     active_section: str | None = None
     pending_captions: list[tuple[str, int, str]] = []
-    figures_by_source: dict[str, FigureRecord] = {}
-    tables_by_source: dict[str, TableRecord] = {}
-    order = 0
-    page_order: dict[int, int] = {}
+    figures_by_src: dict[str, FigureRecord] = {}
+    tables_by_src: dict[str, TableRecord] = {}
+    order, page_order = 0, {}
 
-    def walk(node: dict, inherited_page: int | None = None,
-             inherited_furniture: str | None = None) -> None:
-        """递归读取 OpenDataLoader 树状节点；表格单元格由 table 分支统一提取并记录来源。
-        """
+    def walk(node: dict, inherited_page: int | None = None, inherited_furniture: str | None = None) -> None:
         nonlocal order, active_section
-        kind = str(node.get('type') or '').lower().replace(' ', '_')
-        page = _parser_integer(
-            node.get('page number') or inherited_page or 1, 'OpenDataLoader page number')
-        children = node.get('kids') or []
-        if kind in {'header', 'footer'}:
-            inherited_furniture = 'page_header' if kind == 'header' else 'page_footer'
-            if any(isinstance(child, dict) for child in children):
-                for child in children:
-                    if isinstance(child, dict):
-                        walk(child, page, inherited_furniture)
+        kind = str(node.get("type") or "").lower().replace(" ", "_")
+        page = _parser_integer(node.get("page number") or inherited_page or 1, "OpenDataLoader page number")
+        children = node.get("kids") or []
+        dict_children = [ch for ch in children if isinstance(ch, dict)]
+        if kind in {"header", "footer"}:
+            inherited_furniture = "page_header" if kind == "header" else "page_footer"
+            if dict_children:
+                for ch in dict_children:
+                    walk(ch, page, inherited_furniture)
                 return
-            if _all_text(node).strip():
-                kind = 'paragraph'
-            else:
+            if not _all_text(node).strip():
                 return
-        if kind in {'page', 'document', 'text_block'}:
-            if kind == 'text_block' and not any(isinstance(child, dict) for child in children):
-                # 叶子 text_block 可能直接携带正文，不能作为空容器丢弃。
-                if _all_text(node).strip():
-                    kind = 'paragraph'
-                else:
+            kind = "paragraph"
+        if kind in {"page", "document", "text_block"}:
+            if kind == "text_block" and not dict_children:
+                if not _all_text(node).strip():
                     return
+                kind = "paragraph"
             else:
-                for child in children:
-                    if isinstance(child, dict):
-                        walk(child, page, inherited_furniture)
+                for ch in dict_children:
+                    walk(ch, page, inherited_furniture)
                 return
-        # 只有 table 分支读取单元格：这样 row_index、column_index 和跨行/跨列信息不会丢。
-        # Cells are read inside their table to retain row/col provenance.
-        source_ref = str(node.get('id')) if node.get('id') is not None else None
+        source_ref = str(node.get("id")) if node.get("id") is not None else None
         if not 1 <= page <= len(record.pages):
-            record.warnings.append(f'Element on out-of-range page {page}: {kind}')
+            record.warnings.append(f"Element on out-of-range page {page}: {kind}")
             return
-        if kind == 'table':
-            table = _build_odl_table(
-                node, record, doc_id=doc_id, page=page,
-                source_ref=source_ref, reading_order=order + 1,
-                symbol_maps=symbol_maps,
-            )
+        pr = record.pages[page - 1]
+        table_id = figure_id = None
+        if kind == "table":
+            table = _build_odl_table(node, record, doc_id=doc_id, page=page, source_ref=source_ref,
+                                     reading_order=order + 1, symbol_maps=symbol_maps)
             table_id = table.table_id
             record.tables.append(table)
             if source_ref:
-                tables_by_source[source_ref] = table
-            block_kind = 'table'
-            text = ' '.join(c.text for c in table.cells)
-        elif kind in {'image','picture','figure'}:
-            page_record = record.pages[page-1]
-            raw_bbox = node.get('bounding box')
-            figure_bbox = _odl_bbox(raw_bbox, page_record.width, page_record.height)
-            _record_bbox_warning(record, 'OpenDataLoader', page, 'figure', raw_bbox, figure_bbox)
-            figure = FigureRecord(figure_id=f'{doc_id}_fig_{len(record.figures)+1:04d}',
-                page_number=page, image_path=str(node.get('source') or ''),
-                bbox=figure_bbox,source_ref=source_ref,
-                reading_order=order + 1)
-            record.figures.append(figure)
+                tables_by_src[source_ref] = table
+            block_kind, text = "table", " ".join(c.text for c in table.cells)
+        elif kind in {"image", "picture", "figure"}:
+            raw_b = node.get("bounding box")
+            fb = _odl_bbox(raw_b, pr.width, pr.height)
+            _record_bbox_warning(record, "OpenDataLoader", page, "figure", raw_b, fb)
+            fig = FigureRecord(figure_id=f"{doc_id}_fig_{len(record.figures) + 1:04d}", page_number=page,
+                               image_path=str(node.get("source") or ""), bbox=fb,
+                               source_ref=source_ref, reading_order=order + 1)
+            figure_id = fig.figure_id
+            record.figures.append(fig)
             if source_ref:
-                figures_by_source[source_ref] = figure
-            block_kind = 'picture'
-            text = ''
-        elif kind in {'heading','title','paragraph','caption','list_item','list_item_text','text','code'}:
+                figures_by_src[source_ref] = fig
+            block_kind, text = "picture", ""
+        elif kind in {"heading", "title", "paragraph", "caption", "list_item", "list_item_text", "text", "code"}:
             text = resolve_symbols(_all_text(node).strip(), page, symbol_maps)
-            block_kind = ('heading' if kind in {'heading','title'} else 'list_item' if kind.startswith('list_') else kind)
+            block_kind = "heading" if kind in {"heading", "title"} else "list_item" if kind.startswith("list_") else kind
         else:
-            for child in children:
-                if isinstance(child,dict):
-                    walk(child, page, inherited_furniture)
+            for ch in dict_children:
+                walk(ch, page, inherited_furniture)
             return
-        if inherited_furniture and block_kind not in {'table', 'picture'}:
+        if inherited_furniture and block_kind not in {"table", "picture"}:
             block_kind = inherited_furniture
         order += 1
-        page_order[page] = page_order.get(page,0)+1
-        block_id = f'{doc_id}_block_{order:05d}'
-        raw_block_bbox = node.get('bounding box')
-        block_bbox = _odl_bbox(
-            raw_block_bbox, record.pages[page-1].width, record.pages[page-1].height)
-        if block_kind not in {'table', 'picture'}:
-            _record_bbox_warning(record, 'OpenDataLoader', page, 'layout element', raw_block_bbox, block_bbox)
-        block = LayoutBlockRecord(block_id=block_id,page_number=page,reading_order=order,
-            page_order=page_order[page],kind=block_kind,
-            label=(inherited_furniture if block_kind == inherited_furniture else kind),
-            text=text,
-            bbox=block_bbox,source_ref=source_ref,section_id=active_section)
-        if block_kind == 'heading':
-            sid = f'{doc_id}_section_{len(sections)+1:04d}'
-            heading_level = _parser_integer(
-                node.get('heading level') or 1, 'OpenDataLoader heading level')
-            sections.append(SectionRecord(section_id=sid,title=text,level=heading_level,
-                                          page_number=page,heading_block_id=block_id))
-            active_section = sid
-            block.section_id = sid
-            block.heading_level = heading_level
-        if block_kind == 'table':
-            block.table_id = table_id
-        if block_kind == 'picture':
-            block.figure_id = figure.figure_id
-        if kind == 'caption':
-            pending_captions.append((str(node.get('linked content id') or ''),page,text))
+        page_order[page] = page_order.get(page, 0) + 1
+        block_id = f"{doc_id}_block_{order:05d}"
+        raw_bb = node.get("bounding box")
+        bb = _odl_bbox(raw_bb, pr.width, pr.height)
+        if block_kind not in {"table", "picture"}:
+            _record_bbox_warning(record, "OpenDataLoader", page, "layout element", raw_bb, bb)
+        block = LayoutBlockRecord(
+            block_id=block_id, page_number=page, reading_order=order, page_order=page_order[page],
+            kind=block_kind, label=(inherited_furniture if block_kind == inherited_furniture else kind),
+            text=text, bbox=bb, source_ref=source_ref, section_id=active_section,
+            table_id=table_id, figure_id=figure_id,
+        )
+        if block_kind == "heading":
+            sid = f"{doc_id}_section_{len(sections) + 1:04d}"
+            lvl = _parser_integer(node.get("heading level") or 1, "OpenDataLoader heading level")
+            sections.append(SectionRecord(section_id=sid, title=text, level=lvl, page_number=page, heading_block_id=block_id))
+            active_section = block.section_id = sid
+            block.heading_level = lvl
+        if kind == "caption":
+            pending_captions.append((str(node.get("linked content id") or ""), page, text))
         record.layout_blocks.append(block)
-        record.pages[page-1].block_ids.append(block_id)
-        if block_kind not in {'table', 'picture'}:
-            for child in children:
-                if isinstance(child, dict):
-                    for image, _ in _odl_image_nodes(child, page):
-                        walk(image, page, inherited_furniture)
+        pr.block_ids.append(block_id)
+        if block_kind not in {"table", "picture"}:
+            for ch in dict_children:
+                for img, _ in _odl_image_nodes(ch, page):
+                    walk(img, page, inherited_furniture)
 
     for _, raw_page in _odl_image_nodes(payload):
-        page = _parser_integer(raw_page, 'OpenDataLoader image page')
-        record.parser_image_counts[page] = record.parser_image_counts.get(page, 0) + 1
-
-    for root in payload['kids']:
-        if isinstance(root,dict):
+        p = _parser_integer(raw_page, "OpenDataLoader image page")
+        record.parser_image_counts[p] = record.parser_image_counts.get(p, 0) + 1
+    for root in payload["kids"]:
+        if isinstance(root, dict):
             walk(root)
     for target, page, text in pending_captions:
-        if target in figures_by_source:
-            figures_by_source[target].caption = text
-        elif target in tables_by_source:
-            tables_by_source[target].caption = text
+        if target in figures_by_src:
+            figures_by_src[target].caption = text
+        elif target in tables_by_src:
+            tables_by_src[target].caption = text
         elif target:
-            record.warnings.append(
-                f'Caption target {target!r} on page {page} not found')
+            record.warnings.append(f"Caption target {target!r} on page {page} not found")
     record.sections = sections
-    return _finalize_record(record, 'ODL', symbol_maps, {'heading', 'paragraph', 'caption', 'list_item'})
+    return _finalize_record(record, "ODL", symbol_maps, {"heading", "paragraph", "caption", "list_item"})
 
 
-def _mineru_blocks(payload: dict) -> list[tuple[int,dict]]:
-    """兼容不同 MinerU 输出结构，取出标准页面块集合。
-    """
+def _mineru_blocks(payload: dict) -> list[tuple[int, dict]]:
     if not isinstance(payload, dict):
-        raise ParserError('MinerU MiddleJson root must be an object')
-    pages = payload.get('pages')
-    if not isinstance(pages,list):
-        raise ParserError('MinerU MiddleJson missing pages array')
-    result=[]
-    for idx,p in enumerate(pages):
-        if not isinstance(p,dict):
-            continue
-        page = _parser_integer(p.get('page_idx', idx), 'MinerU page_idx') + 1
-        for b in p.get('blocks') or []:
-            if isinstance(b,dict):
-                result.append((page,b))
-    return result
+        raise ParserError("MinerU MiddleJson root must be an object")
+    pages = payload.get("pages")
+    if not isinstance(pages, list):
+        raise ParserError("MinerU MiddleJson missing pages array")
+    return [
+        (_parser_integer(p.get("page_idx", idx), "MinerU page_idx") + 1, b)
+        for idx, p in enumerate(pages) if isinstance(p, dict)
+        for b in (p.get("blocks") or []) if isinstance(b, dict)
+    ]
 
 
 def _mineru_bbox(value: Any, width: float | None, height: float | None) -> list[float] | None:
-    """按 MinerU 坐标与真实页面宽高换算标准矩形，缺失坐标时不推断。
-    """
     bbox = _bbox(value)
-    if bbox is None:
-        return None
-    if width is None or height is None:
+    if bbox is None or width is None or height is None:
         return bbox
     if not _bbox_inside_page([0, 0, width, height], width, height):
         return None
-    # MinerU MiddleJson 的坐标可能是 0~1 的相对位置；乘真实页宽/页高才能归一化。
-    # DocVortex MiddleJson uses normalized (0..1) page coordinates.
-    if all(0 <= number <= 1 for number in bbox):
-        bbox = [bbox[0] * width, bbox[1] * height,
-                bbox[2] * width, bbox[3] * height]
+    if all(0 <= n <= 1 for n in bbox):
+        bbox = [bbox[0] * width, bbox[1] * height, bbox[2] * width, bbox[3] * height]
     return bbox if _bbox_inside_page(bbox, width, height) else None
 
 
 def _mineru_table_html(block: dict[str, Any]) -> str | None:
-    content = block.get('content')
-    items = content if isinstance(content, list) else []
-    candidates = [
-        item.get('content') for item in items
-        if isinstance(item, dict)
-        and item.get('type') in {'html', 'table_html', 'table_body'}
-        and isinstance(item.get('content'), str)
-    ]
-    if isinstance(block.get('html'), str):
-        candidates.append(block['html'])
-    return next((candidate for candidate in candidates
-                 if candidate and '<table' in candidate.lower()),
-                next((candidate for candidate in candidates if candidate), None))
+    items = block.get("content") if isinstance(block.get("content"), list) else []
+    cands = [i.get("content") for i in items
+             if isinstance(i, dict) and i.get("type") in {"html", "table_html", "table_body"} and isinstance(i.get("content"), str)]
+    if isinstance(block.get("html"), str):
+        cands.append(block["html"])
+    return next((c for c in cands if c and "<table" in c.lower()), next((c for c in cands if c), None))
 
 
-def _append_mineru_table_cell(table: TableRecord, page: int, row_index: int,
-                              column: int, cell_data: tuple[str, int, int, bool, list[str]],
-                              symbol_maps: dict, occupied: set[tuple[int, int]]) -> int:
-    value, row_span, col_span, header, image_paths = cell_data
-    # rowspan/colspan 要检查整个矩形，而不只检查左上角。
-    while any((r, c) in occupied
-              for r in range(row_index, row_index + row_span)
-              for c in range(column, column + col_span)):
-        column += 1
-        if column + col_span > MAX_TABLE_GRID_SLOTS:
-            raise ParserError(f'MinerU table at page {page}: no valid column slot')
-    if len(occupied) + row_span * col_span > MAX_TABLE_GRID_SLOTS:
-        raise ParserError(
-            f'MinerU table at page {page}: occupied grid exceeds limit {MAX_TABLE_GRID_SLOTS}')
-    text = resolve_symbols(value, page, symbol_maps)
-    table.cells.append(TableCellRecord(
-        cell_id=f'{table.table_id}_cell_{len(table.cells)+1:04d}',
-        table_id=table.table_id, page_number=page, row_index=row_index,
-        column_index=column, row_span=row_span, col_span=col_span, text=text,
-        normalized_text=' '.join(text.split()), column_header=header,
-        images=[CellImageRecord(source_ref=path, image_path=path) for path in image_paths]))
-    occupied.update((r, c) for r in range(row_index, row_index + row_span)
-                    for c in range(column, column + col_span))
-    return column + col_span
-
-
-def _parse_mineru_table_grid(table: TableRecord, html: str, page: int,
-                             symbol_maps: dict) -> None:
+def _parse_mineru_table_grid(table: TableRecord, html: str, page: int, symbol_maps: dict) -> None:
     parser = _HTMLCells()
     parser.feed(html)
     occupied: set[tuple[int, int]] = set()
-    for row_index, row in enumerate(parser.rows):
-        column = 0
-        for cell_data in row:
-            column = _append_mineru_table_cell(
-                table, page, row_index, column, cell_data, symbol_maps, occupied)
-    table.num_rows = max((cell.row_index + cell.row_span for cell in table.cells), default=0)
-    table.num_cols = max((cell.column_index + cell.col_span for cell in table.cells), default=0)
+    for r_idx, row in enumerate(parser.rows):
+        col = 0
+        for val, rspan, cspan, header, img_paths in row:
+            while any((r, c) in occupied for r in range(r_idx, r_idx + rspan) for c in range(col, col + cspan)):
+                col += 1
+                if col + cspan > MAX_TABLE_GRID_SLOTS:
+                    raise ParserError(f"MinerU table at page {page}: no valid column slot")
+            if len(occupied) + rspan * cspan > MAX_TABLE_GRID_SLOTS:
+                raise ParserError(f"MinerU table at page {page}: occupied grid exceeds limit {MAX_TABLE_GRID_SLOTS}")
+            text = resolve_symbols(val, page, symbol_maps)
+            table.cells.append(TableCellRecord(
+                cell_id=f"{table.table_id}_cell_{len(table.cells) + 1:04d}", table_id=table.table_id,
+                page_number=page, row_index=r_idx, column_index=col, row_span=rspan, col_span=cspan,
+                text=text, normalized_text=" ".join(text.split()), column_header=header,
+                images=[CellImageRecord(source_ref=p, image_path=p) for p in img_paths],
+            ))
+            occupied.update((r, c) for r in range(r_idx, r_idx + rspan) for c in range(col, col + cspan))
+            col += cspan
+    table.num_rows = max((c.row_index + c.row_span for c in table.cells), default=0)
+    table.num_cols = max((c.column_index + c.col_span for c in table.cells), default=0)
 
 
-def _append_mineru_table(record: DocumentRecord, layout_block: LayoutBlockRecord,
-                         block: dict[str, Any], page: int, order: int, doc_id: str,
-                         symbol_maps: dict) -> None:
-    page_record = record.pages[page - 1]
-    table_id = f'{doc_id}_table_{len(record.tables)+1:04d}'
-    table = TableRecord(
-        table_id=table_id, page_numbers=[page], num_rows=0, num_cols=0,
-        reading_order=order,
-        bbox=_mineru_bbox(block.get('bbox'), page_record.width, page_record.height),
-        continues_previous=bool(block.get('continues_prev')))
-    html = _mineru_table_html(block)
-    table.raw_html = html
-    if html and '<table' in html.lower():
-        try:
-            _parse_mineru_table_grid(table, html, page, symbol_maps)
-        except ParserError as exc:
-            if 'Nested HTML table' not in str(exc):
-                raise
-            record.warnings.append(
-                f'MinerU table at page {page}: nested HTML table is unsupported')
-    else:
-        record.warnings.append(
-            f'MinerU table at page {page}: cell grid unavailable; preserve raw output')
-    record.tables.append(table)
-    cell_text = ' '.join(cell.text for cell in table.cells).strip()
-    if cell_text:
-        layout_block.text = cell_text
-    else:
-        # 上游可能没有 HTML 网格；保留可读文本，不能以空单元格覆盖正文。
-        fallback = _html_plain_text(html) if html else layout_block.text
-        layout_block.text = fallback.strip()
-        if layout_block.text:
-            record.warnings.append(
-                f'MinerU table at page {page}: preserved text without cell grid')
-    layout_block.table_id = table_id
-
-
-def _append_mineru_figure(record: DocumentRecord, layout_block: LayoutBlockRecord,
-                          block: dict[str, Any], page: int, order: int,
-                          doc_id: str) -> None:
-    page_record = record.pages[page - 1]
-    figure = FigureRecord(
-        figure_id=f'{doc_id}_fig_{len(record.figures)+1:04d}', page_number=page,
-        image_path=next((item['image_path'] for item in (block.get('content') or [])
-                         if isinstance(item, dict) and isinstance(item.get('image_path'), str)),
-                        str(block.get('image_path') or '')),
-        source_ref=layout_block.source_ref,
-        bbox=_mineru_bbox(block.get('bbox'), page_record.width, page_record.height), reading_order=order)
-    record.figures.append(figure)
-    layout_block.figure_id = figure.figure_id
-
-
-def _append_mineru_block(record: DocumentRecord, page: int, block: dict[str, Any],
-                         order: int, page_order: int, active_section: str | None,
-                         symbol_maps: dict, doc_id: str) -> str | None:
-    page_record = record.pages[page - 1]
-    kind_label = str(block.get('type') or 'unknown').lower()
-    text = resolve_symbols(_all_text(block.get('content', [])).strip(), page, symbol_maps)
-    raw_bbox = block.get('bbox')
-    bbox = _mineru_bbox(raw_bbox, page_record.width, page_record.height)
-    _record_bbox_warning(record, 'MinerU', page, 'layout element', raw_bbox, bbox)
-    kind = ('heading' if kind_label in {'title', 'chapter', 'heading', 'section_title'}
-            else 'table' if 'table' in kind_label
-            else 'picture' if kind_label in {'image', 'figure', 'chart'} else 'paragraph')
-    block_id = f'{doc_id}_block_{order:05d}'
-    layout_block = LayoutBlockRecord(
-        block_id=block_id, page_number=page, reading_order=order,
-        page_order=page_order, kind=kind, label=kind_label, text=text,
-        bbox=bbox, section_id=active_section,
-        source_ref=f'mineru://page/{page}/block/{block.get("index", order)}')
-    if kind == 'heading':
-        try:
-            level = max(1, int(block.get('heading_level', block.get('level', 1))))
-        except (TypeError, ValueError):
-            level = 1
-        active_section = f'{doc_id}_section_{len(record.sections)+1:04d}'
-        record.sections.append(SectionRecord(
-            section_id=active_section, title=layout_block.text, level=level,
-            page_number=layout_block.page_number, heading_block_id=layout_block.block_id))
-        layout_block.heading_level = level
-        layout_block.section_id = active_section
-    elif kind == 'table':
-        _append_mineru_table(record, layout_block, block, page, order, doc_id, symbol_maps)
-    elif kind == 'picture':
-        _append_mineru_figure(record, layout_block, block, page, order, doc_id)
-    record.layout_blocks.append(layout_block)
-    page_record.block_ids.append(block_id)
-    return active_section
-
-
-def normalize_mineru(payload: dict[str,Any], pdf:Path, data_dir:Path, doc_id:str) -> DocumentRecord:
-    """把 MinerU 布局、table_body 和 HTML 单元格转为与 ODL 相同的数据模型。
-
-    参数：payload 为 MinerU 原始结构化 JSON，其他参数与 ODL 标准化一致。
-    返回：解析来源为 mineru 的 DocumentRecord；保留各单元格的行列跨度。
-    """
+def normalize_mineru(payload: dict[str, Any], pdf: Path, data_dir: Path, doc_id: str) -> DocumentRecord:
+    """将 MinerU MiddleJson 转为与 ODL 相同的 DocumentRecord。"""
     try:
         return _normalize_mineru(payload, pdf, data_dir, doc_id)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ParserError(f'Invalid MinerU output ({type(exc).__name__})') from exc
+        raise ParserError(f"Invalid MinerU output ({type(exc).__name__})") from exc
 
 
-def _normalize_mineru(
-        payload: dict[str, Any], pdf: Path, data_dir: Path, doc_id: str
-) -> DocumentRecord:
-    if not isinstance(payload, dict) or payload.get('schema') != 'docvortex.middle':
-        raise ParserError('MinerU output is not MiddleJson 2.x (schema=docvortex.middle)')
+def _normalize_mineru(payload: dict[str, Any], pdf: Path, data_dir: Path, doc_id: str) -> DocumentRecord:
+    if not isinstance(payload, dict) or payload.get("schema") != "docvortex.middle":
+        raise ParserError("MinerU output is not MiddleJson 2.x (schema=docvortex.middle)")
     record = _make_base(pdf, data_dir, doc_id)
     symbol_maps = pdf_page_symbol_maps(pdf)
-    record.parser = 'mineru'
-    record.title = pdf.stem
+    record.parser, record.title = "mineru", pdf.stem
     order, per_page, active_section = 0, {}, None
     for page, block in _mineru_blocks(payload):
-        kind = str(block.get('type') or '').lower()
-        image_count = int(kind in {'image', 'figure', 'chart'})
-        if 'table' in kind:
-            counter = _ImageTagCounter()
-            counter.feed(_mineru_table_html(block) or "")
-            image_count += counter.count
-        if image_count:
-            record.parser_image_counts[page] = record.parser_image_counts.get(page, 0) + image_count
-        if page < 1 or page > len(record.pages):
-            record.warnings.append(f'MinerU invalid page {page}')
+        kind_label = str(block.get("type") or "unknown").lower()
+        img_cnt = int(kind_label in {"image", "figure", "chart"})
+        if "table" in kind_label:
+            cnt = _ImageTagCounter()
+            cnt.feed(_mineru_table_html(block) or "")
+            img_cnt += cnt.count
+        if img_cnt:
+            record.parser_image_counts[page] = record.parser_image_counts.get(page, 0) + img_cnt
+        if not 1 <= page <= len(record.pages):
+            record.warnings.append(f"MinerU invalid page {page}")
             continue
         order += 1
         per_page[page] = per_page.get(page, 0) + 1
-        active_section = _append_mineru_block(
-            record, page, block, order, per_page[page], active_section, symbol_maps, doc_id)
-    return _finalize_record(record, 'MinerU', symbol_maps, {'heading', 'paragraph'})
+        pr = record.pages[page - 1]
+        text = resolve_symbols(_all_text(block.get("content", [])).strip(), page, symbol_maps)
+        raw_bb = block.get("bbox")
+        bb = _mineru_bbox(raw_bb, pr.width, pr.height)
+        _record_bbox_warning(record, "MinerU", page, "layout element", raw_bb, bb)
+        kind = ("heading" if kind_label in {"title", "chapter", "heading", "section_title"}
+                else "table" if "table" in kind_label
+                else "picture" if kind_label in {"image", "figure", "chart"} else "paragraph")
+        bid = f"{doc_id}_block_{order:05d}"
+        lb = LayoutBlockRecord(
+            block_id=bid, page_number=page, reading_order=order, page_order=per_page[page],
+            kind=kind, label=kind_label, text=text, bbox=bb, section_id=active_section,
+            source_ref=f"mineru://page/{page}/block/{block.get('index', order)}",
+        )
+        if kind == "heading":
+            try:
+                lvl = max(1, int(block.get("heading_level", block.get("level", 1))))
+            except (TypeError, ValueError):
+                lvl = 1
+            active_section = f"{doc_id}_section_{len(record.sections) + 1:04d}"
+            record.sections.append(SectionRecord(section_id=active_section, title=lb.text, level=lvl,
+                                                 page_number=page, heading_block_id=bid))
+            lb.heading_level, lb.section_id = lvl, active_section
+        elif kind == "table":
+            tid = f"{doc_id}_table_{len(record.tables) + 1:04d}"
+            table = TableRecord(table_id=tid, page_numbers=[page], num_rows=0, num_cols=0, reading_order=order,
+                                bbox=bb, continues_previous=bool(block.get("continues_prev")))
+            html = table.raw_html = _mineru_table_html(block)
+            if html and "<table" in html.lower():
+                try:
+                    _parse_mineru_table_grid(table, html, page, symbol_maps)
+                except ParserError as exc:
+                    if "Nested HTML table" not in str(exc):
+                        raise
+                    record.warnings.append(f"MinerU table at page {page}: nested HTML table is unsupported")
+            else:
+                record.warnings.append(f"MinerU table at page {page}: cell grid unavailable; preserve raw output")
+            record.tables.append(table)
+            cell_text = " ".join(c.text for c in table.cells).strip()
+            if cell_text:
+                lb.text = cell_text
+            else:
+                lb.text = (_html_plain_text(html) if html else lb.text).strip()
+                if lb.text:
+                    record.warnings.append(f"MinerU table at page {page}: preserved text without cell grid")
+            lb.table_id = tid
+        elif kind == "picture":
+            fig = FigureRecord(
+                figure_id=f"{doc_id}_fig_{len(record.figures) + 1:04d}", page_number=page,
+                image_path=next((i["image_path"] for i in (block.get("content") or [])
+                                 if isinstance(i, dict) and isinstance(i.get("image_path"), str)),
+                                str(block.get("image_path") or "")),
+                source_ref=lb.source_ref, bbox=bb, reading_order=order,
+            )
+            record.figures.append(fig)
+            lb.figure_id = fig.figure_id
+        record.layout_blocks.append(lb)
+        pr.block_ids.append(bid)
+    return _finalize_record(record, "MinerU", symbol_maps, {"heading", "paragraph"})
+
 
 def safe_extract(zip_file: Path, root: Path, *, max_members: int | None = None,
                  max_member_uncompressed_bytes: int | None = None,
                  max_total_uncompressed_bytes: int | None = None) -> None:
-    """Safely extract a bounded MinerU ZIP after validating every member path."""
+    """校验所有成员路径与大小上限后安全解压 MinerU ZIP。"""
     root = root.resolve()
-    member_limit = MAX_ZIP_MEMBERS if max_members is None else max_members
-    file_limit = MAX_ZIP_MEMBER_UNCOMPRESSED_BYTES if max_member_uncompressed_bytes is None else max_member_uncompressed_bytes
-    total_limit = MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES if max_total_uncompressed_bytes is None else max_total_uncompressed_bytes
+    mlim = MAX_ZIP_MEMBERS if max_members is None else max_members
+    flim = MAX_ZIP_MEMBER_UNCOMPRESSED_BYTES if max_member_uncompressed_bytes is None else max_member_uncompressed_bytes
+    tlim = MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES if max_total_uncompressed_bytes is None else max_total_uncompressed_bytes
     with zipfile.ZipFile(zip_file) as z:
         infos = z.infolist()
-        if len(infos) > member_limit:
-            raise ParserError(f'ZIP member-count limit exceeded: {len(infos)} > {member_limit}')
-        if sum(info.file_size for info in infos) > total_limit:
-            raise ParserError('ZIP total uncompressed-size limit exceeded')
+        if len(infos) > mlim:
+            raise ParserError(f"ZIP member-count limit exceeded: {len(infos)} > {mlim}")
+        if sum(i.file_size for i in infos) > tlim:
+            raise ParserError("ZIP total uncompressed-size limit exceeded")
         for info in infos:
-            if info.file_size > file_limit:
-                raise ParserError(f'ZIP member uncompressed-size limit exceeded: {info.filename}')
+            if info.file_size > flim:
+                raise ParserError(f"ZIP member uncompressed-size limit exceeded: {info.filename}")
             if not (root / info.filename).resolve().is_relative_to(root):
-                raise ParserError(f'Unsafe ZIP entry: {info.filename}')
+                raise ParserError(f"Unsafe ZIP entry: {info.filename}")
         z.extractall(root)

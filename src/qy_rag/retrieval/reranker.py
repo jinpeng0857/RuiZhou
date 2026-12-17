@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 import httpx
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-DEFAULT_RERANKER_MAX_LENGTH = 1024
+DEFAULT_RERANKER_MAX_LENGTH = 512
 DEFAULT_RERANKER_MAX_CHARS = 800
 
 

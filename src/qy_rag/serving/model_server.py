@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from qy_rag.embedding.bge_m3 import BgeM3Embedder
@@ -82,7 +82,10 @@ def create_model_server_app(
     def rerank(req: RerankRequest) -> RerankResponse:
         if not req.texts:
             return RerankResponse(scores=[])
-        scores = app.state.reranker.score(req.query, req.texts)
+        active_reranker = getattr(app.state, "reranker", None)
+        if active_reranker is None:
+            raise HTTPException(status_code=503, detail="Reranker model is not loaded")
+        scores = active_reranker.score(req.query, req.texts)
         return RerankResponse(scores=scores)
 
     return app

@@ -16,6 +16,12 @@ _SPEC_MODEL_RE = re.compile(
     r"(?<![A-Za-z0-9])(\d{4})([A-Z]{1,2})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+# 物料号在规格后还有分组和数字序号，如 -X-014、-02-005-A、-2H-X-003-1。
+# 保留只有轴名的图纸标题（2516E-X轴）以及整机配置（3016EF-2H-30C）。
+_PART_NUMBER_SUFFIX_RE = re.compile(
+    r"(?:-\dH)?-(?:[A-Z]+|\d+)-\d+(?:-[A-Z0-9]+)*(?![A-Z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
 _SERIES_MODEL_RE = re.compile(
     r"(?<![A-Za-z0-9])(EF|E|F|C)\s*(?:型机|机型|型)",
     re.IGNORECASE,
@@ -99,6 +105,8 @@ def extract_model_specs(text: str) -> list[ModelSpec]:
     # Level 2: 无前缀规格型号（如 2516E、2516C、1622SM）
     l2_spans: list[tuple[int, int]] = []
     for m in _SPEC_MODEL_RE.finditer(masked_l1):
+        if _PART_NUMBER_SUFFIX_RE.match(masked_l1, m.end()):
+            continue
         l2_spans.append(m.span())
         _add(ModelSpec(
             family="",

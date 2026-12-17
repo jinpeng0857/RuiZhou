@@ -1,14 +1,4 @@
-"""结构化分块的数据准备模块（v0.9.0）。
-
-本模块只读取 OpenDataLoader/MinerU + 清洗阶段留下的 DocumentRecord，绝不再次解析 PDF。
-
-核心规则：
-1. 正文遵守标题层级，生成 heading_path，例如 ["设备", "报警", "解决方案"]。
-2. 优先使用 logical_tables；一个逻辑表格先保留为完整结构单元，不按单元格切块。
-3. 超限表格按完整逻辑行拆分，每个检索块重复表头。
-4. 图文混合单元格的图片路径、figure_id 与行文本一起保存，同时保留 source_cell_ids。
-5. 解析事实和清洗顺序来自布局，视觉关联仅由调用方显式提供。
-"""
+"""结构化分块的数据准备模块：将清洗后的 DocumentRecord 转为结构化 LangChain Document。"""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -18,16 +8,18 @@ from typing import Any
 
 from qy_rag.ingestion.assets import AssetBundle
 from qy_rag.ingestion.image_binding import attach_image_bindings
-from qy_rag.schemas.document import (
-    DocumentRecord, FigureRecord, LayoutBlockRecord, TableRecord, TableCellRecord,
-)
+from qy_rag.schemas.document import DocumentRecord, FigureRecord, LayoutBlockRecord, TableCellRecord, TableRecord
 from qy_rag.storage.asset_manifest import source_pdf_name
 
 _ASSET_MARKDOWN = re.compile(r"!\[asset\]\(([^)]+)\)")
+_NOISE_CAD_TITLE = re.compile(r"^(?:model|layout\s*\d*|模型|布局\s*\d*)$", re.I)
+_HEADER_VOCAB = re.compile(
+    r"序号|编号|名称|类别|字段|项目|参数|型号|问题|故障|现象|原因|方案|方法|排除|处理|"
+    r"措施|内容|说明|备注|类型|单位|结果|操作|状态|描述|数值|位置|时间"
+)
 
 
 def _unique(items):
-    """按输入顺序去重，不丢掉有意义的零值。"""
     return list(dict.fromkeys(x for x in items if x is not None and x != ""))
 
 
@@ -36,31 +28,24 @@ def _asset_failures(assets: AssetBundle | None, element_ids: list[str]) -> list[
         return []
     wanted = set(element_ids)
     return [
-        {key: failure[key] for key in (
-            "element_id", "cell_id", "doc_id", "page_no", "error_type", "failure_reason"
-        ) if failure.get(key) is not None}
-        for failure in assets.failures
-        if failure.get("element_id") in wanted or failure.get("cell_id") in wanted
+        {k: f[k] for k in ("element_id", "cell_id", "doc_id", "page_no", "error_type", "failure_reason") if f.get(k) is not None}
+        for f in assets.failures if f.get("element_id") in wanted or f.get("cell_id") in wanted
     ]
 
 
 def _append_asset_markdown(text: str, asset_refs: list[str]) -> str:
     existing = set(_ASSET_MARKDOWN.findall(text))
-    missing = [ref for ref in asset_refs if ref not in existing]
-    if not missing:
-        return text
-    return text + (" " if text else "") + " ".join(f"![asset]({ref})" for ref in missing)
+    missing = [r for r in asset_refs if r not in existing]
+    return text if not missing else text + (" " if text else "") + " ".join(f"![asset]({r})" for r in missing)
 
 
 def _document(text: str, **metadata):
-    """真正的检索文档仍使用 LangChain Document，不另造存储格式。"""
     from langchain_core.documents import Document
     return Document(page_content=text, metadata=metadata)
 
 
 @dataclass
 class _CellView:
-    """渲染时临时使用的单元格视图；源数据本身保持原样。"""
     row: int
     col: int
     row_span: int
@@ -74,7 +59,6 @@ class _CellView:
 
 @dataclass
 class _FigureView:
-    """保存独立图片检索块渲染所需的来源与章节信息。"""
     figure: FigureRecord
     anchor: LayoutBlockRecord
     block_text: str
@@ -87,8 +71,7 @@ class _FigureView:
 
 
 def _trimmed_span(element_id: str, text: str, **extra) -> dict[str, Any]:
-    return {"element_id": element_id, "start": len(text) - len(text.lstrip()),
-            "end": len(text.rstrip()), **extra}
+    return {"element_id": element_id, "start": len(text) - len(text.lstrip()), "end": len(text.rstrip()), **extra}
 
 
 def _dedupe_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -96,71 +79,66 @@ def _dedupe_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _section_ancestry(by_id: dict[str, Any], section: Any) -> list[Any]:
-    family, seen, current = [], set(), section
-    while current and current.section_id not in seen:
-        seen.add(current.section_id)
-        family.append(current)
-        current = by_id.get(current.parent_section_id)
+    family, seen, cur = [], set(), section
+    while cur and cur.section_id not in seen:
+        seen.add(cur.section_id)
+        family.append(cur)
+        cur = by_id.get(cur.parent_section_id)
     family.reverse()
     return family
 
 
 def _section_info(record: DocumentRecord, block: LayoutBlockRecord, stack: list[tuple[int, str, str]]):
-    """确定当前块所属的最具体标题路径，不只记录最后一级标题。"""
     by_id = {s.section_id: s for s in record.sections}
-    section = by_id.get(block.section_id)
-    if section:
-        for index, (_, section_id, _) in enumerate(stack):
-            if section_id == section.section_id:
-                selected = stack[:index + 1]
-                return section.section_id, [t for _, _, t in selected], [lv for lv, _, _ in selected]
-        family = _section_ancestry(by_id, section)
-        if len(family) > 1:
-            return section.section_id, [item.title for item in family], [item.level for item in family]
-        return section.section_id, [section.title], [section.level]
+    sec = by_id.get(block.section_id)
+    if sec:
+        for i, (_, sid, _) in enumerate(stack):
+            if sid == sec.section_id:
+                sel = stack[:i + 1]
+                return sec.section_id, [t for _, _, t in sel], [lv for lv, _, _ in sel]
+        fam = _section_ancestry(by_id, sec)
+        return sec.section_id, [s.title for s in fam], [s.level for s in fam]
     if stack:
         return stack[-1][1], [item[2] for item in stack], [item[0] for item in stack]
     return "__document__", ([record.title] if record.title else []), []
 
 
-def _page_section_info(record: DocumentRecord, page_no: int
-                       ) -> tuple[str, list[str], list[int], list[str]]:
-    heading_order = {block.block_id: block.reading_order for block in record.layout_blocks}
-    section = max((item for item in record.sections if item.page_number <= page_no),
-                  key=lambda item: (item.page_number, heading_order.get(item.heading_block_id, -1)),
-                  default=None)
-    if section is None:
+def _page_section_info(record: DocumentRecord, page_no: int) -> tuple[str, list[str], list[int], list[str]]:
+    h_order = {b.block_id: b.reading_order for b in record.layout_blocks}
+    sec = max((s for s in record.sections if s.page_number <= page_no),
+              key=lambda s: (s.page_number, h_order.get(s.heading_block_id, -1)), default=None)
+    if sec is None:
         return "__document__", ([record.title] if record.title else []), [], []
-    by_id = {item.section_id: item for item in record.sections}
-    layout_block_ids = {block.block_id for block in record.layout_blocks}
-    family = _section_ancestry(by_id, section)
-    headings = [item.title for item in family]
-    levels = [item.level for item in family]
-    heading_block_ids = [item.heading_block_id for item in family
-                         if item.heading_block_id in layout_block_ids]
-    return section.section_id, headings, levels, heading_block_ids
+    fam = _section_ancestry({s.section_id: s for s in record.sections}, sec)
+    b_ids = {b.block_id for b in record.layout_blocks}
+    return sec.section_id, [s.title for s in fam], [s.level for s in fam], [s.heading_block_id for s in fam if s.heading_block_id in b_ids]
 
 
-_NOISE_CAD_TITLE = re.compile(r"^(?:model|layout\s*\d*|模型|布局\s*\d*)$", re.IGNORECASE)
+def _image_location_text(record: DocumentRecord, page_no: int, bbox: list[float] | None) -> str:
+    page = next((p for p in record.pages if p.page_number == page_no), None)
+    if not page or not bbox or len(bbox) != 4 or not page.width or not page.height or page.width <= 0 or page.height <= 0:
+        return f"图片位置：第{page_no}页"
+    left, top, right, bottom = bbox
+    if right <= left or bottom <= top:
+        return f"图片位置：第{page_no}页"
+    if (right - left) * (bottom - top) >= page.width * page.height * 0.8:
+        return f"图片位置：第{page_no}页整页"
+    col = min(2, max(0, int(((left + right) / 2) / page.width * 3)))
+    row = min(2, max(0, int(((top + bottom) / 2) / page.height * 3)))
+    pos = (("左上", "上中", "右上"), ("左中", "中心", "右中"), ("左下", "下中", "右下"))
+    return f"图片位置：第{page_no}页{pos[row][col]}区域"
 
 
-def _clean_headings(headings: list[str]) -> list[str]:
-    return [h for h in headings if h and not _NOISE_CAD_TITLE.fullmatch(h.strip())]
-
-
-def _image_search_text(record: DocumentRecord, *, headings: list[str],
-                       figure_title: str, image_text: str,
-                       page_no: int | None, bbox: list[float] | None) -> str:
-    pdf_name = source_pdf_name(record.source_path)
+def _image_search_text(record: DocumentRecord, *, headings: list[str], figure_title: str,
+                       image_text: str, page_no: int | None, bbox: list[float] | None) -> str:
     parts = []
-    if pdf_name:
+    if pdf_name := source_pdf_name(record.source_path):
         parts.append(f"PDF 文件名：{pdf_name}")
     title = (record.title or "").strip()
     if title and not _NOISE_CAD_TITLE.fullmatch(title):
         parts.append(f"文档标题：{title}")
-    clean_headings = _clean_headings(headings)
-    if clean_headings:
-        parts.append("章节路径：" + " > ".join(clean_headings))
+    if clean_h := [h for h in headings if h and not _NOISE_CAD_TITLE.fullmatch(h.strip())]:
+        parts.append("章节路径：" + " > ".join(clean_h))
     if page_no is not None:
         parts.append(_image_location_text(record, page_no, bbox))
     if figure_title:
@@ -170,626 +148,405 @@ def _image_search_text(record: DocumentRecord, *, headings: list[str],
     return "\n".join(_unique(parts))
 
 
-def _image_location_text(record: DocumentRecord, page_no: int,
-                         bbox: list[float] | None) -> str:
-    """Add a page and region label derived from the source PDF coordinates."""
-    page = next((item for item in record.pages if item.page_number == page_no), None)
-    if (page is None or not bbox or len(bbox) != 4 or not page.width or not page.height
-            or page.width <= 0 or page.height <= 0):
-        return f"图片位置：第{page_no}页"
-
-    left, top, right, bottom = bbox
-    if right <= left or bottom <= top:
-        return f"图片位置：第{page_no}页"
-    if (right - left) * (bottom - top) >= page.width * page.height * 0.8:
-        return f"图片位置：第{page_no}页整页"
-
-    column = min(2, max(0, int(((left + right) / 2) / page.width * 3)))
-    row = min(2, max(0, int(((top + bottom) / 2) / page.height * 3)))
-    positions = (("左上", "上中", "右上"),
-                 ("左中", "中心", "右中"),
-                 ("左下", "下中", "右下"))
-    return f"图片位置：第{page_no}页{positions[row][column]}区域"
-
-
 def _base_metadata(record: DocumentRecord, *, pages: list[int], section_id: str,
                    headings: list[str], levels: list[int], element_type: str, **extra):
-    """集中填写元数据，保证正文、表格、图片拥有同样的公共字段。"""
-    page_images = {page.page_number: page.page_image for page in record.pages}
-    metadata = dict(
+    page_images = {p.page_number: p.page_image for p in record.pages}
+    meta = dict(
         doc_id=record.doc_id, source=record.source_path, title=record.title or "",
-        element_type=element_type,
-        node_type="figure" if element_type == "image" else element_type,
+        element_type=element_type, node_type="figure" if element_type == "image" else element_type,
         section_id=section_id, heading_path=list(headings), headings=list(headings),
-        heading_levels=list(levels),
-        page_numbers=_unique(pages),
+        heading_levels=list(levels), page_numbers=_unique(pages),
         page_image_paths=_unique(page_images.get(p) for p in pages),
         block_ids=[], cell_ids=[], figure_ids=[], source_refs=[], image_paths=[],
         asset_ref=[], bboxes=[], reading_orders=[],
     )
-    metadata.update(extra)
-    return metadata
+    meta.update(extra)
+    return meta
 
 
-def _render_figure_document(record: DocumentRecord, view: _FigureView,
-                            assets: AssetBundle | None):
-    figure = view.figure
-    anchor = view.anchor
-    figures = [figure, *view.related_figures]
-    figure_bboxes = [item.bbox for item in figures if item.bbox]
-    location_bbox = ([min(box[0] for box in figure_bboxes),
-                      min(box[1] for box in figure_bboxes),
-                      max(box[2] for box in figure_bboxes),
-                      max(box[3] for box in figure_bboxes)]
-                     if figure_bboxes else None)
-    figure_ids = [item.figure_id for item in figures]
-    asset_refs = assets.resolve(figure_ids=figure_ids) if assets else []
-    native_pages = [asset for asset in assets.records
-                    if asset.get("asset_ref") in asset_refs
-                    and asset.get("render_method") == "pymupdf_page"
-                    and asset.get("image_text")] if assets else []
-    image_text = "\n".join(_unique([view.block_text, *(asset["image_text"] for asset in native_pages)]))
-    semantic_text = _image_search_text(
-        record, headings=view.headings, figure_title=view.figure_title,
-        image_text=image_text, page_no=figure.page_number, bbox=location_bbox)
-    metadata = _base_metadata(
-        record, pages=[figure.page_number], section_id=view.section_id,
-        headings=view.headings, levels=view.levels, element_type="text" if native_pages else "image",
-        is_atomic=True, figure_ids=figure_ids,
-        image_paths=asset_refs if assets else [figure.image_path],
-        asset_ref=asset_refs, bbox=figure.bbox,
-        bboxes=[{"page_no": item.page_number, "bbox": item.bbox} for item in figures
-                if item.bbox],
-        caption=None, figure_title=view.figure_title or None, semantic_text=semantic_text,
-        source_pdf_name=source_pdf_name(record.source_path),
-        image_text=image_text or None, is_diagram_text=bool(native_pages),
-        reading_order=anchor.reading_order, reading_orders=[anchor.reading_order],
-        parser_name=figure.engine or record.parser,
-        asset_persist_failures=_asset_failures(assets, [figure.figure_id]),
+def _render_figure_document(record: DocumentRecord, view: _FigureView, assets: AssetBundle | None):
+    fig, anchor = view.figure, view.anchor
+    figs = [fig, *view.related_figures]
+    fboxes = [f.bbox for f in figs if f.bbox]
+    loc_bbox = ([min(b[0] for b in fboxes), min(b[1] for b in fboxes),
+                 max(b[2] for b in fboxes), max(b[3] for b in fboxes)] if fboxes else None)
+    fids = [f.figure_id for f in figs]
+    refs = assets.resolve(figure_ids=fids) if assets else []
+    native_pages = ([a for a in assets.records if a.get("asset_ref") in refs
+                     and a.get("render_method") == "pymupdf_page" and a.get("image_text")] if assets else [])
+    img_text = "\n".join(_unique([view.block_text, *(a["image_text"] for a in native_pages)]))
+    sem_text = _image_search_text(record, headings=view.headings, figure_title=view.figure_title,
+                                  image_text=img_text, page_no=fig.page_number, bbox=loc_bbox)
+    meta = _base_metadata(
+        record, pages=[fig.page_number], section_id=view.section_id, headings=view.headings, levels=view.levels,
+        element_type="text" if native_pages else "image", is_atomic=True, figure_ids=fids,
+        image_paths=refs if assets else [fig.image_path], asset_ref=refs, bbox=fig.bbox,
+        bboxes=[{"page_no": f.page_number, "bbox": f.bbox} for f in figs if f.bbox],
+        caption=None, figure_title=view.figure_title or None, semantic_text=sem_text,
+        source_pdf_name=source_pdf_name(record.source_path), image_text=img_text or None,
+        is_diagram_text=bool(native_pages), reading_order=anchor.reading_order, reading_orders=[anchor.reading_order],
+        parser_name=fig.engine or record.parser, asset_persist_failures=_asset_failures(assets, [fig.figure_id]),
         block_ids=[anchor.block_id] if view.has_layout_block else [],
-        source_refs=_unique([anchor.source_ref, *(item.source_ref for item in figures)]))
-    metadata["source_unit_ids"] = _unique([
-        *figure_ids, *([anchor.block_id] if view.has_layout_block else [])])
+        source_refs=_unique([anchor.source_ref, *(f.source_ref for f in figs)]),
+        source_unit_ids=_unique([*fids, *([anchor.block_id] if view.has_layout_block else [])]),
+    )
     if view.has_layout_block and view.block_text:
-        metadata["source_spans"] = [_trimmed_span(anchor.block_id, anchor.text)]
-    content_text = _append_asset_markdown(semantic_text, asset_refs)
-    if not assets and not semantic_text:
-        content_text = f"图片：{figure.figure_id}"
-    return _document(content_text, **metadata)
+        meta["source_spans"] = [_trimmed_span(anchor.block_id, anchor.text)]
+    content = _append_asset_markdown(sem_text, refs)
+    if not assets and not sem_text:
+        content = f"图片：{fig.figure_id}"
+    return _document(content, **meta)
 
 
 def _vector_page_documents(record: DocumentRecord, assets: AssetBundle | None) -> list:
     if assets is None:
         return []
-    represented_ids = {figure.figure_id for figure in record.figures}
-    return [
-        _vector_page_document(record, assets, asset["figure_id"])
-        for asset in assets.records
-        if asset.get("render_method") == "pymupdf_page"
-        and asset.get("figure_id") not in represented_ids
-    ]
-
-
-def _vector_page_document(record: DocumentRecord, assets: AssetBundle,
-                          figure_id: str, *, source_title: str = ""):
-    asset = next(item for item in assets.records if item.get("figure_id") == figure_id)
-    page_no = asset["page_no"]
-    section_id, headings, levels, heading_block_ids = _page_section_info(record, page_no)
-    asset_refs = assets.resolve(figure_ids=[figure_id])
-    figure_title = source_title or asset.get("figure_title") or ""
-    semantic_text = _image_search_text(
-        record, headings=headings, figure_title=figure_title,
-        image_text=asset.get("image_text") or "", page_no=page_no, bbox=asset.get("bbox"))
-    metadata = _base_metadata(
-        record, pages=[page_no], section_id=section_id, headings=headings,
-        levels=levels, element_type="text" if asset.get("image_text") else "image", is_atomic=True,
-        is_diagram_text=bool(asset.get("image_text")), image_text=asset.get("image_text") or None,
-        figure_ids=[figure_id], image_paths=asset_refs, asset_ref=asset_refs,
-        block_ids=heading_block_ids,
-        bbox=asset.get("bbox"), bboxes=[{"page_no": page_no, "bbox": asset.get("bbox")}],
-        caption=None, figure_title=figure_title or None, semantic_text=semantic_text,
-        source_pdf_name=asset["source_pdf_name"], parser_name=asset["parser_name"],
-        render_method=asset["render_method"], render_dpi=asset["render_dpi"])
-    if source_title:
-        metadata["source_spans"] = [{"element_id": figure_id, "start": 0,
-                                     "end": len(source_title)}]
-    metadata["source_unit_ids"] = [figure_id]
-    metadata["asset_persist_failures"] = _asset_failures(assets, [figure_id])
-    return _document(_append_asset_markdown(semantic_text, asset_refs), **metadata)
+    rep_ids = {f.figure_id for f in record.figures}
+    docs = []
+    for a in assets.records:
+        fid = a.get("figure_id")
+        if a.get("render_method") != "pymupdf_page" or fid in rep_ids:
+            continue
+        pno = a["page_no"]
+        sid, headings, levels, h_bids = _page_section_info(record, pno)
+        refs = assets.resolve(figure_ids=[fid])
+        ftitle = a.get("figure_title") or ""
+        sem = _image_search_text(record, headings=headings, figure_title=ftitle,
+                                 image_text=a.get("image_text") or "", page_no=pno, bbox=a.get("bbox"))
+        meta = _base_metadata(
+            record, pages=[pno], section_id=sid, headings=headings, levels=levels,
+            element_type="text" if a.get("image_text") else "image", is_atomic=True,
+            is_diagram_text=bool(a.get("image_text")), image_text=a.get("image_text") or None,
+            figure_ids=[fid], image_paths=refs, asset_ref=refs, block_ids=h_bids,
+            bbox=a.get("bbox"), bboxes=[{"page_no": pno, "bbox": a.get("bbox")}],
+            caption=None, figure_title=ftitle or None, semantic_text=sem,
+            source_pdf_name=a["source_pdf_name"], parser_name=a["parser_name"],
+            render_method=a["render_method"], render_dpi=a["render_dpi"],
+            source_unit_ids=[fid], asset_persist_failures=_asset_failures(assets, [fid]),
+        )
+        docs.append(_document(_append_asset_markdown(sem, refs), **meta))
+    return docs
 
 
 def _table_views(record: DocumentRecord):
-    """将逻辑表格或旧版物理表格变为可统一渲染的单元格视图。
-
-    特别注意：如果 logical_tables 存在，不得额外索引其来源物理表，
-    否则同一表格会重复出现在向量索引里。
-    """
-    physical_tables = {t.table_id: t for t in record.tables}
-    physical_cells = {c.cell_id: c for t in record.tables for c in t.cells}
-    covered_tables: set[str] = set()
+    phys_tables = {t.table_id: t for t in record.tables}
+    phys_cells = {c.cell_id: c for t in record.tables for c in t.cells}
+    covered: set[str] = set()
     result: list[tuple[str, list[str], list[int], list[_CellView], TableRecord]] = []
-
     for logical in record.logical_tables:
-        sources = [physical_tables[k] for k in logical.source_table_ids if k in physical_tables]
-        if not sources:
+        srcs = [phys_tables[k] for k in logical.source_table_ids if k in phys_tables]
+        if not srcs:
             continue
-        covered_tables.update(t.table_id for t in sources)
+        covered.update(t.table_id for t in srcs)
         ignored = set(logical.ignored_repeated_header_cell_ids)
         cells = []
-        for cell in logical.cells:
-            source_ids = [cid for cid in cell.source_cell_ids if cid not in ignored]
-            if not source_ids and cell.source_cell_ids:
+        for c in logical.cells:
+            sids = [cid for cid in c.source_cell_ids if cid not in ignored]
+            if not sids and c.source_cell_ids:
                 continue
-            source_records = [physical_cells[cid] for cid in source_ids if cid in physical_cells]
+            srecs = [phys_cells[cid] for cid in sids if cid in phys_cells]
             cells.append(_CellView(
-                row=cell.row_index, col=cell.column_index,
-                row_span=cell.row_span, col_span=cell.col_span,
-                text=cell.text, cell_ids=source_ids,
-                pages=cell.page_numbers or _unique(s.page_number for s in source_records),
-                is_header=any(s.column_header for s in source_records),
-                is_row_header=any(s.row_header for s in source_records),
+                row=c.row_index, col=c.column_index, row_span=c.row_span, col_span=c.col_span,
+                text=c.text, cell_ids=sids, pages=c.page_numbers or _unique(s.page_number for s in srecs),
+                is_header=any(s.column_header for s in srecs), is_row_header=any(s.row_header for s in srecs),
             ))
-        result.append((logical.logical_table_id, list(logical.source_table_ids),
-                       list(logical.page_numbers), cells, sources[0]))
-    for table in record.tables:
-        if table.table_id in covered_tables:
+        result.append((logical.logical_table_id, list(logical.source_table_ids), list(logical.page_numbers), cells, srcs[0]))
+    for t in record.tables:
+        if t.table_id in covered:
             continue
         cells = [
-            _CellView(
-                row=c.row_index, col=c.column_index,
-                row_span=c.row_span, col_span=c.col_span,
-                text=(c.normalized_text or c.text), cell_ids=[c.cell_id],
-                pages=([c.page_number] if c.page_number is not None else table.page_numbers),
-                is_header=c.column_header, is_row_header=c.row_header,
-            ) for c in table.cells
+            _CellView(row=c.row_index, col=c.column_index, row_span=c.row_span, col_span=c.col_span,
+                      text=(c.normalized_text or c.text), cell_ids=[c.cell_id],
+                      pages=([c.page_number] if c.page_number is not None else t.page_numbers),
+                      is_header=c.column_header, is_row_header=c.row_header)
+            for c in t.cells
         ]
-        result.append((table.table_id, [table.table_id], list(table.page_numbers), cells, table))
-    return result, physical_cells
+        result.append((t.table_id, [t.table_id], list(t.page_numbers), cells, t))
+    return result, phys_cells
 
 
-def _table_headers(rows: dict[int, list[_CellView]], ncols: int
-                   ) -> tuple[dict[int, list[str]], list[int], bool, str | None]:
-    # 同一列可能包含多层表头；跨列标题按 col_span 传播到所覆盖的列。
-    # 只有无表头标记的起始行（跳过前导空行及单单元格分组标题行），并且满足短词 + 多列明确表头词时才保守推断。
-    header_vocabulary = re.compile(
-        r"序号|编号|名称|类别|字段|项目|参数|型号|问题|故障|现象|原因|方案|方法|排除|处理|"
-        r"措施|内容|说明|备注|类型|单位|结果|操作|状态|描述|数值|位置|时间"
-    )
-    # 注意：部分解析器错误地把「续表第一页的第一条数据行」标为 column_header。
-    # 如首列是编号 2/5/11，或者单元格过长，很可能不是表头。
-    # 宁可使用“第N列”这样的中性标识，也不能让第 2 条故障成为错误的全表标题。
-    column_headers: dict[int, list[str]] = defaultdict(list)
-    header_rows = []
-    header_inferred = False
+def _table_headers(rows: dict[int, list[_CellView]], ncols: int) -> tuple[dict[int, list[str]], list[int], bool, str | None]:
+    col_headers: dict[int, list[str]] = defaultdict(list)
+    header_rows: list[int] = []
+    inferred = False
     nonempty_rows = [r for r, rc in sorted(rows.items()) if any(c.text.strip() for c in rc)]
-    effective_first_row = nonempty_rows[0] if nonempty_rows else min(rows, default=0)
-    banner_row: int | None = None
-    banner_candidate: str | None = None
-    header_candidate_row = effective_first_row
-    first_nonempty = [c for c in rows.get(effective_first_row, []) if c.text.strip()]
-    if (ncols >= 2 and len(first_nonempty) == 1 and len(nonempty_rows) >= 2
-            and len(first_nonempty[0].text.strip()) <= 40
-            and not re.fullmatch(r"[0-9０-９]+[.)、．]?", first_nonempty[0].text.strip())):
-        banner_row = effective_first_row
-        banner_candidate = first_nonempty[0].text.strip()
-        header_candidate_row = nonempty_rows[1]
-    for row, row_cells in sorted(rows.items()):
-        if not row_cells:
+    first_row = nonempty_rows[0] if nonempty_rows else min(rows, default=0)
+    banner_row, banner_cand, cand_row = None, None, first_row
+    first_ne = [c for c in rows.get(first_row, []) if c.text.strip()]
+    if (ncols >= 2 and len(first_ne) == 1 and len(nonempty_rows) >= 2
+            and len(first_ne[0].text.strip()) <= 40 and not re.fullmatch(r"[0-9０-９]+[.)、．]?", first_ne[0].text.strip())):
+        banner_row, banner_cand, cand_row = first_row, first_ne[0].text.strip(), nonempty_rows[1]
+    for row, rcells in sorted(rows.items()):
+        if not rcells:
             continue
-        verified = all(c.is_header for c in row_cells)
-        nonempty = [c for c in row_cells if c.text.strip()]
-        if len(nonempty) < min(2, ncols):
+        ne = [c for c in rcells if c.text.strip()]
+        if len(ne) < min(2, ncols) or re.fullmatch(r"[0-9０-９]+[.)、．]?", min(ne, key=lambda c: c.col).text.strip()):
             continue
-        leftmost = min(nonempty, key=lambda c: c.col)
-        if re.fullmatch(r"[0-9０-９]+[.)、．]?", leftmost.text.strip()):
-            continue
-        if verified:
-            if any(len(c.text.strip()) > 48 for c in nonempty):
+        if all(c.is_header for c in rcells):
+            if any(len(c.text.strip()) > 48 for c in ne):
                 continue
         else:
-            # 推断仅限于起始候选行、所有列均有内容、短标签且至少两个字段词。
-            # 这些都是降低误判的必要条件，不满足就使用中性“第N列”。
-            covered_cols = {col for c in nonempty for col in range(c.col, c.col + c.col_span)}
-            if (row != header_candidate_row or any(c.is_header for c in row_cells)
-                    or len(covered_cols) < ncols
-                    or any(len(c.text.strip()) > 20 for c in nonempty)
-                    or sum(bool(header_vocabulary.search(c.text)) for c in nonempty) < 2):
+            covered = {col for c in ne for col in range(c.col, c.col + c.col_span)}
+            if (row != cand_row or any(c.is_header for c in rcells) or len(covered) < ncols
+                    or any(len(c.text.strip()) > 20 for c in ne)
+                    or sum(bool(_HEADER_VOCAB.search(c.text)) for c in ne) < 2):
                 continue
-            header_inferred = True
+            inferred = True
         header_rows.append(row)
-        for cell in nonempty:
-            for col in range(cell.col, cell.col + cell.col_span):
-                if cell.text not in column_headers[col]:
-                    column_headers[col].append(cell.text)
-    banner_title: str | None = None
+        for c in ne:
+            for col in range(c.col, c.col + c.col_span):
+                if c.text not in col_headers[col]:
+                    col_headers[col].append(c.text)
+    banner_title = None
     if header_rows and banner_row is not None and banner_row not in header_rows:
-        header_rows = [banner_row, *header_rows]
-        banner_title = banner_candidate
-    return column_headers, header_rows, header_inferred, banner_title
+        header_rows, banner_title = [banner_row, *header_rows], banner_cand
+    return col_headers, header_rows, inferred, banner_title
 
 
 def _render_table(record: DocumentRecord, *, view, physical_cells: dict[str, TableCellRecord],
-                  headings: list[str], levels: list[int],
-                  section_id: str, assets: AssetBundle | None = None):
-    """渲染一个完整逻辑表，并为后续按完整行拆分保留来源信息。"""
+                  headings: list[str], levels: list[int], section_id: str, assets: AssetBundle | None = None):
     table_id, table_ids, pages, cells, first_table = view
-    ncols = max((t.num_cols for t in record.tables if t.table_id in table_ids), default=0)
-    ncols = max(ncols, max((c.col + c.col_span for c in cells), default=0))
+    ncols = max(max((t.num_cols for t in record.tables if t.table_id in table_ids), default=0),
+                max((c.col + c.col_span for c in cells), default=0))
     rows: dict[int, list[_CellView]] = defaultdict(list)
     for c in cells:
         rows[c.row].append(c)
-
-    column_headers, header_rows, header_inferred, banner_title = _table_headers(rows, ncols)
-
-    caption = first_table.caption or table_id
+    col_headers, header_rows, inferred, banner_title = _table_headers(rows, ncols)
     lines = []
     if headings:
         lines.append("章节路径：" + " > ".join(headings))
-    lines.append(f"表格：{caption}")
+    lines.append(f"表格：{first_table.caption or table_id}")
     if banner_title:
         lines.append(f"表格标题：{banner_title}")
-    if column_headers:
-        lines.append("表头：" + "；".join(
-            f"{col+1}列={' / '.join(column_headers[col])}"
-            for col in sorted(column_headers)))
-
-    all_cell_ids: list[str] = []
-    all_image_paths: list[str] = []
-    all_asset_refs: list[str] = []
-    all_source_refs: list[str] = []
-    row_image_refs: list[dict[str, Any]] = []
-    cell_provenance: list[dict[str, Any]] = []
-    row_segments: list[dict[str, Any]] = []
-    header_segments: list[dict[str, Any]] = []
-    source_tables = [table for table in record.tables if table.table_id in table_ids]
+    if col_headers:
+        lines.append("表头：" + "；".join(f"{col + 1}列={' / '.join(col_headers[col])}" for col in sorted(col_headers)))
     static_header_lines = list(lines)
-    for row_index, row_cells in sorted(rows.items()):
-        row_cell_ids: list[str] = []
-        row_source_spans: list[dict[str, Any]] = []
-        row_image_paths: list[str] = []
-        row_asset_refs: list[str] = []
-        row_source_refs: list[str] = []
-        current_row_image_refs: list[dict[str, Any]] = []
-        row_provenance: list[dict[str, Any]] = []
-        for cell in row_cells:
-            all_cell_ids.extend(cell.cell_ids)
-            row_cell_ids.extend(cell.cell_ids)
-            provenance = {
-                "row_index": cell.row, "column_index": cell.col,
-                "row_span": cell.row_span, "col_span": cell.col_span,
-                "source_cell_ids": list(cell.cell_ids),
-            }
-            cell_provenance.append(provenance)
-            row_provenance.append(provenance)
-        # 被 rowspan 占据的“行标题”应延续到后面的行，提供完整的行语境。
-        active_row_headers = _unique(
-            prior.text for prior in cells
-            if prior.is_row_header and prior.text.strip()
-            and prior.row <= row_index < prior.row + prior.row_span)
-        # 表头行也要保留原始文本与图片引用；只给它特殊标记，不丢弃。
+
+    all_cids, all_imgs, all_refs, all_srefs = [], [], [], []
+    row_img_refs, cell_prov, row_segs, header_segs = [], [], [], []
+    src_tables = [t for t in record.tables if t.table_id in table_ids]
+    for r_idx, rcells in sorted(rows.items()):
+        r_cids, r_spans, r_imgs, r_refs, r_srefs, cur_img_refs, r_prov = [], [], [], [], [], [], []
+        for c in rcells:
+            all_cids.extend(c.cell_ids)
+            r_cids.extend(c.cell_ids)
+            prov = {"row_index": c.row, "column_index": c.col, "row_span": c.row_span,
+                    "col_span": c.col_span, "source_cell_ids": list(c.cell_ids)}
+            cell_prov.append(prov)
+            r_prov.append(prov)
+        active_rh = _unique(p.text for p in cells if p.is_row_header and p.text.strip() and p.row <= r_idx < p.row + p.row_span)
         cells_text = []
-        for cell in sorted(row_cells, key=lambda c: c.col):
-            names = []
-            for col in range(cell.col, cell.col + cell.col_span):
-                names.extend(column_headers.get(col, []))
-            label = " / ".join(_unique(names)) if names else f"第{cell.col+1}列"
-            if cell.is_row_header:
-                label = "行标题（" + label + "）"
-            images = []
-            cell_ids = list(cell.cell_ids)
-            for cell_id in cell.cell_ids:
-                source_cell = physical_cells.get(cell_id)
-                if source_cell:
-                    if source_cell.images:
-                        images.extend(image.image_path for image in source_cell.images if image.image_path)
-                    elif source_cell.cell_image_path:
-                        images.append(source_cell.cell_image_path)
-                    if source_cell.content_ref:
-                        all_source_refs.append(source_cell.content_ref)
-                        row_source_refs.append(source_cell.content_ref)
-            images = _unique(images)
-            asset_refs = assets.resolve(element_ids=cell_ids) if assets else []
+        for c in sorted(rcells, key=lambda x: x.col):
+            names = [n for col in range(c.col, c.col + c.col_span) for n in col_headers.get(col, [])]
+            label = " / ".join(_unique(names)) if names else f"第{c.col + 1}列"
+            if c.is_row_header:
+                label = f"行标题（{label}）"
+            imgs = []
+            for cid in c.cell_ids:
+                if sc := physical_cells.get(cid):
+                    imgs.extend([i.image_path for i in sc.images if i.image_path] if sc.images
+                                else ([sc.cell_image_path] if sc.cell_image_path else []))
+                    if sc.content_ref:
+                        all_srefs.append(sc.content_ref)
+                        r_srefs.append(sc.content_ref)
+            imgs = _unique(imgs)
+            refs = assets.resolve(element_ids=list(c.cell_ids)) if assets else []
             if assets:
-                all_asset_refs.extend(asset_refs)
-                all_image_paths.extend(asset_refs)
-                row_asset_refs.extend(asset_refs)
-                row_image_paths.extend(asset_refs)
+                all_refs.extend(refs)
+                all_imgs.extend(refs)
+                r_refs.extend(refs)
+                r_imgs.extend(refs)
             else:
-                all_image_paths.extend(images)
-                row_image_paths.extend(images)
-            if images:
-                # 保留解析器直接提供的单元格图片来源。
-                row_image_ref = {
-                    "row_index": row_index, "column_index": cell.col,
-                    "cell_ids": list(cell.cell_ids),
-                    "figure_ids": [],
-                    "image_paths": asset_refs if assets else images,
-                }
+                all_imgs.extend(imgs)
+                r_imgs.extend(imgs)
+            if imgs:
+                ref_obj = {"row_index": r_idx, "column_index": c.col, "cell_ids": list(c.cell_ids),
+                           "figure_ids": [], "image_paths": refs if assets else imgs}
                 if assets:
-                    row_image_ref["asset_ref"] = asset_refs
-                row_image_refs.append(row_image_ref)
-                current_row_image_refs.append(row_image_ref)
-            body = cell.text.strip()
-            for cell_id in cell.cell_ids:
-                source_cell = physical_cells.get(cell_id)
-                if source_cell is None or not source_cell.text.strip():
-                    continue
-                start = len(source_cell.text) - len(source_cell.text.lstrip())
-                end = len(source_cell.text.rstrip())
-                source_text = source_cell.text[start:end]
-                if source_text and source_text in body:
-                    row_source_spans.append({
-                        "element_id": cell_id, "start": start, "end": end,
-                    })
-            if assets and asset_refs:
-                body = _append_asset_markdown(body, asset_refs)
-            elif not assets and images:
-                body += (" " if body else "") + "[图片引用：" + "、".join(
-                    images) + "]"
+                    ref_obj["asset_ref"] = refs
+                row_img_refs.append(ref_obj)
+                cur_img_refs.append(ref_obj)
+            body = c.text.strip()
+            for cid in c.cell_ids:
+                sc = physical_cells.get(cid)
+                if sc and sc.text.strip():
+                    s, e = len(sc.text) - len(sc.text.lstrip()), len(sc.text.rstrip())
+                    if sc.text[s:e] and sc.text[s:e] in body:
+                        r_spans.append({"element_id": cid, "start": s, "end": e})
+            if assets and refs:
+                body = _append_asset_markdown(body, refs)
+            elif not assets and imgs:
+                body += (" " if body else "") + "[图片引用：" + "、".join(imgs) + "]"
             if body:
                 cells_text.append(f"{label}：{body}")
         if cells_text:
-            row_label = f"第{row_index+1}行（表头）：" if row_index in header_rows else f"第{row_index+1}行："
-            if active_row_headers and row_index not in header_rows:
-                row_label += "行标题=" + " / ".join(active_row_headers) + "；"
-            row_text = row_label + "；".join(cells_text)
-            lines.append(row_text)
-            row_pages = _unique(page for cell in row_cells for page in cell.pages)
-            row_metadata = {
-                "cell_ids": _unique(row_cell_ids),
-                "source_unit_ids": _unique(row_cell_ids),
-                "page_numbers": row_pages,
-                "figure_ids": [],
-                "image_paths": _unique(row_image_paths),
-                "asset_ref": _unique(row_asset_refs),
-                "source_refs": _unique(row_source_refs),
-                "row_image_refs": current_row_image_refs,
-                "cell_provenance": row_provenance,
-                "bboxes": [
-                    {"page_no": page_no, "bbox": table.bbox}
-                    for table in source_tables if table.bbox
-                    for page_no in table.page_numbers if page_no in row_pages
-                ],
-                "asset_persist_failures": _asset_failures(assets, row_cell_ids),
+            rlabel = f"第{r_idx + 1}行（表头）：" if r_idx in header_rows else f"第{r_idx + 1}行："
+            if active_rh and r_idx not in header_rows:
+                rlabel += "行标题=" + " / ".join(active_rh) + "；"
+            rtext = rlabel + "；".join(cells_text)
+            lines.append(rtext)
+            rpages = _unique(p for c in rcells for p in c.pages)
+            rmeta: dict[str, Any] = {
+                "cell_ids": _unique(r_cids), "source_unit_ids": _unique(r_cids), "page_numbers": rpages,
+                "figure_ids": [], "image_paths": _unique(r_imgs), "asset_ref": _unique(r_refs),
+                "source_refs": _unique(r_srefs), "row_image_refs": cur_img_refs, "cell_provenance": r_prov,
+                "bboxes": [{"page_no": pno, "bbox": t.bbox} for t in src_tables if t.bbox for pno in t.page_numbers if pno in rpages],
+                "asset_persist_failures": _asset_failures(assets, r_cids),
             }
-            if row_source_spans:
-                row_metadata["source_spans"] = _dedupe_spans(row_source_spans)
-            segment = {"row_index": row_index, "text": row_text, "metadata": row_metadata}
-            (header_segments if row_index in header_rows else row_segments).append(segment)
-    # 表格结构完全缺失时，至少保留解析器已有的表格文字，不能只剩一个表名。
-    # 这里不根据扁平文本臆造行列号；后续可由质量评估/人工复核。
-    table_structure_missing = not any(cell.text.strip() for cell in cells)
-    if table_structure_missing:
-        raw_texts = _unique(b.text.strip() for b in record.layout_blocks
-                            if b.table_id in table_ids and b.text.strip())
+            if r_spans:
+                rmeta["source_spans"] = _dedupe_spans(r_spans)
+            (header_segs if r_idx in header_rows else row_segs).append({"row_index": r_idx, "text": rtext, "metadata": rmeta})
+
+    missing = not any(c.text.strip() for c in cells)
+    if missing:
+        raw_texts = _unique(b.text.strip() for b in record.layout_blocks if b.table_id in table_ids and b.text.strip())
         if raw_texts:
             lines.append("原始表格文本（单元格结构缺失，待复核）：" + " ".join(raw_texts))
-
-    all_cell_ids = _unique(all_cell_ids + [cid for cell in cells for cid in cell.cell_ids])
-    all_pages = _unique(pages + [page for cell in cells for page in cell.pages])
-    meta = _base_metadata(record, pages=all_pages, section_id=section_id,
-                          headings=headings, levels=levels, element_type="table",
-                          table_id=table_id, source_table_ids=table_ids,
-                          table_row_count=len(rows), table_column_count=ncols,
-                          header_row_indices=header_rows,
-                          header_source=("inferred_from_header_terms" if header_inferred else
-                                         "verified_parser_flags" if header_rows else "unknown"),
-                          row_image_refs=row_image_refs,
-                          cell_provenance=cell_provenance,
-                          source_unit_ids=all_cell_ids,
-                          has_embedded_images=bool(row_image_refs),
-                          table_structure_missing=table_structure_missing,
-                          is_atomic=True, cell_ids=all_cell_ids,
-                          figure_ids=[],
-                          image_paths=_unique(all_image_paths),
-                          asset_ref=_unique(all_asset_refs),
-                          bbox=first_table.bbox,
-                          bboxes=[{"page_no": page_no, "bbox": table.bbox}
-                                  for table in source_tables if table.bbox
-                                  for page_no in table.page_numbers],
-                          raw_table_html=first_table.raw_html,
-                          source_refs=_unique(all_source_refs))
-    table_source_spans = [
-        span for segment in [*header_segments, *row_segments]
-        for span in segment["metadata"].get("source_spans", [])
-    ]
-    if table_source_spans:
-        meta["source_spans"] = _dedupe_spans(table_source_spans)
-    rendered = "\n".join(lines)
-    has_cleaned_cell_changes = any(
-        cell.normalized_text and cell.normalized_text != cell.text
-        for table in source_tables for cell in table.cells
+    all_cids = _unique(all_cids + [cid for c in cells for cid in c.cell_ids])
+    meta = _base_metadata(
+        record, pages=_unique(pages + [p for c in cells for p in c.pages]), section_id=section_id,
+        headings=headings, levels=levels, element_type="table", table_id=table_id, source_table_ids=table_ids,
+        table_row_count=len(rows), table_column_count=ncols, header_row_indices=header_rows,
+        header_source="inferred_from_header_terms" if inferred else ("verified_parser_flags" if header_rows else "unknown"),
+        row_image_refs=row_img_refs, cell_provenance=cell_prov, source_unit_ids=all_cids,
+        has_embedded_images=bool(row_img_refs), table_structure_missing=missing, is_atomic=True,
+        cell_ids=all_cids, figure_ids=[], image_paths=_unique(all_imgs), asset_ref=_unique(all_refs),
+        bbox=first_table.bbox,
+        bboxes=[{"page_no": pno, "bbox": t.bbox} for t in src_tables if t.bbox for pno in t.page_numbers],
+        raw_table_html=first_table.raw_html, source_refs=_unique(all_srefs),
+        asset_persist_failures=_asset_failures(assets, all_cids),
+        _table_header_text="\n".join(static_header_lines + [s["text"] for s in header_segs]),
+        _table_header_segments=header_segs, _table_row_segments=row_segs,
     )
-    raw_html = "" if has_cleaned_cell_changes else "\n".join(
-        _unique(table.raw_html for table in source_tables if table.raw_html))
-    if raw_html:
-        rendered = "\n".join([*lines[:2], raw_html, *lines[2:]])
+    tspans = [sp for seg in [*header_segs, *row_segs] for sp in seg["metadata"].get("source_spans", [])]
+    if tspans:
+        meta["source_spans"] = _dedupe_spans(tspans)
+    has_changes = any(c.normalized_text and c.normalized_text != c.text for t in src_tables for c in t.cells)
+    raw_html = "" if has_changes else "\n".join(_unique(t.raw_html for t in src_tables if t.raw_html))
+    rendered = "\n".join([*lines[:2], raw_html, *lines[2:]]) if raw_html else "\n".join(lines)
     meta["raw_table_html"] = raw_html or None
-    meta["asset_persist_failures"] = _asset_failures(assets, all_cell_ids)
-    meta["_table_header_text"] = "\n".join(
-        static_header_lines + [segment["text"] for segment in header_segments])
-    meta["_table_header_segments"] = header_segments
-    meta["_table_row_segments"] = row_segments
     return _document(rendered, **meta)
 
 
-def build_structured_documents(record: DocumentRecord,
-                               assets: AssetBundle | None = None) -> list:
-    """按版面顺序建立结构化单元：正文段落、完整逻辑表格、独立图片。
-
-    标题仅作为路径信息，不再独立索引一次；否则会产生大量内容很少的重复块。
-    """
-    vector_page_documents = _vector_page_documents(record, assets)
+def build_structured_documents(record: DocumentRecord, assets: AssetBundle | None = None) -> list:
+    """按版面顺序建立结构化单元：正文段落、完整逻辑表格与独立图片。"""
+    vector_docs = _vector_page_documents(record, assets)
     by_heading = {s.heading_block_id: s for s in record.sections}
-    table_views, physical_cells = _table_views(record)
-    table_by_id = {source_id: view for view in table_views for source_id in view[1]}
-    emitted_tables: set[str] = set()
+    table_views, phys_cells = _table_views(record)
+    table_by_id = {sid: v for v in table_views for sid in v[1]}
     figures = {f.figure_id: f for f in record.figures}
-    caption_figures_by_ref: dict[str, list[str]] = defaultdict(list)
-    for figure in record.figures:
-        for reference in figure.caption_refs:
-            caption_figures_by_ref[reference].append(figure.figure_id)
-    emitted_figures: set[str] = set()
-    emitted_figure_groups: set[tuple[str, ...]] = set()
-    out = []
-    stack: list[tuple[int, str, str]] = []
+    cap_figs_by_ref: dict[str, list[str]] = defaultdict(list)
+    for f in record.figures:
+        for ref in f.caption_refs:
+            cap_figs_by_ref[ref].append(f.figure_id)
+    emitted_tables, emitted_figs, emitted_fgroups = set(), set(), set()
+    out, stack = [], []
     blocks = sorted(record.layout_blocks, key=lambda b: (b.reading_order, b.page_number, b.page_order))
     block_by_id = {b.block_id: b for b in blocks}
-    heading_blocks_by_section = {
-        section.section_id: block_by_id[section.heading_block_id]
-        for section in record.sections if section.heading_block_id in block_by_id
-    }
-    paragraph_by_first = {}
-    consumed_paragraph_blocks: set[str] = set()
-    for paragraph in record.paragraphs:
-        existing = [block_by_id[b] for b in paragraph.source_block_ids if b in block_by_id]
-        if not existing or not paragraph.text.strip():
+    hblocks_by_sec = {s.section_id: block_by_id[s.heading_block_id] for s in record.sections if s.heading_block_id in block_by_id}
+    para_by_first, consumed_pblocks = {}, set()
+    for p in record.paragraphs:
+        ex = [block_by_id[b] for b in p.source_block_ids if b in block_by_id]
+        if not ex or not p.text.strip() or any(b.block_id in consumed_pblocks for b in ex):
             continue
-        # 避免一个块被多个重叠逻辑段落重复索引。
-        if any(b.block_id in consumed_paragraph_blocks for b in existing):
-            continue
-        existing.sort(key=lambda b: b.reading_order)
-        paragraph_by_first[existing[0].block_id] = paragraph
-        consumed_paragraph_blocks.update(b.block_id for b in existing)
+        ex.sort(key=lambda b: b.reading_order)
+        para_by_first[ex[0].block_id] = p
+        consumed_pblocks.update(b.block_id for b in ex)
 
-    def add_table(view, anchor):
-        table_id = view[0]
-        if table_id in emitted_tables:
-            return
-        sid, titles, levels = _section_info(record, anchor, stack)
-        out.append(_render_table(record, view=view, physical_cells=physical_cells,
-                                 headings=titles, levels=levels,
-                                 section_id=sid, assets=assets))
-        emitted_tables.add(table_id)
-
-    def add_figure(figure, anchor):
-        composite = next((asset for asset in assets.records
-                          if asset.get("figure_id") == figure.figure_id and
-                          asset.get("related_figure_ids")), None) if assets else None
-        related_ids = composite.get("related_figure_ids", []) if composite else []
-        group_ids = tuple([figure.figure_id, *related_ids])
-        block_text = anchor.text.strip() if anchor.kind == "picture" else ""
-        # 图引用去重不能吞掉图片块承载的独立编号步骤或 OCR 正文。
-        if not block_text and (group_ids in emitted_figure_groups or any(
-                member_id in emitted_figures for member_id in group_ids)):
-            return
-        related_figures = [item for item in record.figures if item.figure_id in related_ids]
-        figure_title = "；".join(
-            item.caption.strip() for item in [figure, *related_figures]
-            if item.caption and item.caption.strip()
-        )
-        if not figure_title and assets:
-            figure_title = next((asset["figure_title"] for asset in assets.records
-                                 if asset.get("figure_id") == figure.figure_id
-                                 and asset.get("figure_title")), "")
-        emitted_figures.add(figure.figure_id)
-        emitted_figures.update(related_ids)
-        emitted_figure_groups.add(group_ids)
-        section_id, headings, levels = _section_info(record, anchor, stack)
-        view = _FigureView(
-            figure=figure, anchor=anchor, block_text=block_text,
-            figure_title=figure_title, section_id=section_id,
-            headings=headings, levels=levels,
-            has_layout_block=anchor.block_id in block_by_id,
-            related_figures=related_figures)
-        out.append(_render_figure_document(record, view, assets))
-
-    # 少数解析器结果没有对应 table/picture 布局块；补充虚拟事件，避免漏索引。
-    seen_table_ids = {b.table_id for b in blocks if b.table_id}
-    seen_figure_ids = {b.figure_id for b in blocks if b.figure_id}
-    events: list[tuple[int, int, int, str, Any]] = [
-        (b.reading_order, b.page_number, i, "block", b) for i, b in enumerate(blocks)]
-    fallback = 1000000
-    for view in table_views:
-        if any(source in seen_table_ids for source in view[1]):
-            continue
-        first = view[4]
-        anchor = LayoutBlockRecord(
-            block_id="synthetic:" + view[0], page_number=(view[2] or [1])[0],
-            reading_order=first.reading_order if first.reading_order is not None else fallback,
-            page_order=0, kind="table", label="table", table_id=view[1][0])
-        events.append((anchor.reading_order, anchor.page_number, fallback, "block", anchor))
-        fallback += 1
-    for figure in record.figures:
-        if figure.figure_id in seen_figure_ids:
-            continue
-        anchor = LayoutBlockRecord(
-            block_id="synthetic:" + figure.figure_id, page_number=figure.page_number,
-            reading_order=figure.reading_order if figure.reading_order is not None else fallback,
-            page_order=0, kind="picture", label="picture", figure_id=figure.figure_id)
-        events.append((anchor.reading_order, anchor.page_number, fallback, "block", anchor))
-        fallback += 1
+    seen_tids = {b.table_id for b in blocks if b.table_id}
+    seen_fids = {b.figure_id for b in blocks if b.figure_id}
+    events: list[tuple[int, int, int, str, Any]] = [(b.reading_order, b.page_number, i, "block", b) for i, b in enumerate(blocks)]
+    fb = 1_000_000
+    for v in table_views:
+        if not any(s in seen_tids for s in v[1]):
+            a = LayoutBlockRecord(block_id="synthetic:" + v[0], page_number=(v[2] or [1])[0],
+                                  reading_order=v[4].reading_order if v[4].reading_order is not None else fb,
+                                  page_order=0, kind="table", label="table", table_id=v[1][0])
+            events.append((a.reading_order, a.page_number, fb, "block", a))
+            fb += 1
+    for f in record.figures:
+        if f.figure_id not in seen_fids:
+            a = LayoutBlockRecord(block_id="synthetic:" + f.figure_id, page_number=f.page_number,
+                                  reading_order=f.reading_order if f.reading_order is not None else fb,
+                                  page_order=0, kind="picture", label="picture", figure_id=f.figure_id)
+            events.append((a.reading_order, a.page_number, fb, "block", a))
+            fb += 1
 
     for _, _, _, _, block in sorted(events):
         if block.kind in {"heading", "title"}:
-            section = by_heading.get(block.block_id)
-            level = section.level if section else (block.heading_level or 1)
-            level = max(1, level)
-            # 下一个同级或更高级标题到来时，关闭当前章节（保留上级标题）。
-            while stack and stack[-1][0] >= level:
+            sec = by_heading.get(block.block_id)
+            lvl = max(1, sec.level if sec else (block.heading_level or 1))
+            while stack and stack[-1][0] >= lvl:
                 stack.pop()
-            stack.append((level, section.section_id if section else (block.section_id or block.block_id),
-                          (section.title if section else block.text).strip()))
+            stack.append((lvl, sec.section_id if sec else (block.section_id or block.block_id),
+                          (sec.title if sec else block.text).strip()))
             continue
         if block.table_id and block.table_id in table_by_id:
-            add_table(table_by_id[block.table_id], block)
+            v = table_by_id[block.table_id]
+            if v[0] not in emitted_tables:
+                sid, titles, lvls = _section_info(record, block, stack)
+                out.append(_render_table(record, view=v, physical_cells=phys_cells, headings=titles,
+                                         levels=lvls, section_id=sid, assets=assets))
+                emitted_tables.add(v[0])
             continue
-        if (block.figure_id and block.figure_id in figures
-                and block.block_id not in paragraph_by_first
-                and block.block_id not in consumed_paragraph_blocks):
-            add_figure(figures[block.figure_id], block)
+        if block.figure_id and block.figure_id in figures and block.block_id not in para_by_first and block.block_id not in consumed_pblocks:
+            fig = figures[block.figure_id]
+            comp = next((a for a in assets.records if a.get("figure_id") == fig.figure_id and a.get("related_figure_ids")), None) if assets else None
+            rel_ids = comp.get("related_figure_ids", []) if comp else []
+            gids = (fig.figure_id, *rel_ids)
+            btext = block.text.strip() if block.kind == "picture" else ""
+            if btext or (gids not in emitted_fgroups and not any(m in emitted_figs for m in gids)):
+                rel_figs = [f for f in record.figures if f.figure_id in rel_ids]
+                ftitle = "；".join(f.caption.strip() for f in [fig, *rel_figs] if f.caption and f.caption.strip())
+                if not ftitle and assets:
+                    ftitle = next((a["figure_title"] for a in assets.records if a.get("figure_id") == fig.figure_id and a.get("figure_title")), "")
+                emitted_figs.update((fig.figure_id, *rel_ids))
+                emitted_fgroups.add(gids)
+                sid, headings, lvls = _section_info(record, block, stack)
+                out.append(_render_figure_document(record, _FigureView(
+                    figure=fig, anchor=block, block_text=btext, figure_title=ftitle, section_id=sid,
+                    headings=headings, levels=lvls, has_layout_block=block.block_id in block_by_id,
+                    related_figures=rel_figs), assets))
             continue
-        paragraph_anchor = block.block_id in paragraph_by_first
-        if block.kind not in {"paragraph", "list_item", "code", "formula", "caption"} and not paragraph_anchor:
+        para_anchor = block.block_id in para_by_first
+        if (block.kind not in {"paragraph", "list_item", "code", "formula", "caption"} and not para_anchor) or (
+            block.block_id in consumed_pblocks and not para_anchor
+        ):
             continue
-        if block.block_id in consumed_paragraph_blocks and block.block_id not in paragraph_by_first:
-            continue
-        paragraph = paragraph_by_first.get(block.block_id)
-        text = paragraph.text if paragraph else block.text
+        para = para_by_first.get(block.block_id)
+        text = para.text if para else block.text
         if not text.strip():
             continue
-        related_blocks = [block_by_id[b] for b in paragraph.source_block_ids
-                          if b in block_by_id] if paragraph else [block]
-        # 标题归属取逻辑段落首块；跨页段落仍作为一个文本单元。
-        section_id, headings, levels = _section_info(record, block, stack)
-        associated_figures = _unique(
-            fid for b in related_blocks
-            for fid in (([b.figure_id] if b.figure_id else [])
-                        + (caption_figures_by_ref.get(b.source_ref, []) if b.kind == "caption" else [])))
-        source_image_paths = _unique(figures[fid].image_path for fid in associated_figures if fid in figures)
-        asset_refs = assets.resolve(figure_ids=associated_figures) if assets else []
-        # 若图与正文明确关联，通过结构化元数据保留在同一文本块，不再往正文追加 Markdown 图片标记。
-        if associated_figures and assets and asset_refs:
-            emitted_figures.update(associated_figures)
-        elif associated_figures and not assets:
-            text += "\n[图片引用：" + "、".join(associated_figures) + "]"
-            emitted_figures.update(associated_figures)
-        pages = _unique(b.page_number for b in related_blocks)
-        source_text = paragraph.text if paragraph else block.text
-        source_unit_id = paragraph.paragraph_id if paragraph else block.block_id
-        meta = _base_metadata(record, pages=pages, section_id=section_id,
-                              headings=headings, levels=levels, element_type="text",
-                              block_ids=[b.block_id for b in related_blocks],
-                              source_unit_ids=[source_unit_id],
-                              source_spans=[_trimmed_span(source_unit_id, source_text)],
-                              figure_ids=associated_figures,
-                              image_paths=asset_refs if assets else source_image_paths,
-                              asset_ref=asset_refs,
-                              bboxes=[{"page_no": b.page_number, "bbox": b.bbox}
-                                      for b in related_blocks if b.bbox],
-                              reading_order=min(b.reading_order for b in related_blocks),
-                              reading_orders=[b.reading_order for b in related_blocks],
-                              source_refs=_unique(b.source_ref for b in related_blocks))
-        meta["asset_persist_failures"] = _asset_failures(assets, associated_figures)
-        heading = heading_blocks_by_section.get(section_id)
-        if heading and headings and headings[-1] and heading.text.strip() == headings[-1]:
-            meta["_heading_source"] = _trimmed_span(
-                heading.block_id, heading.text, page_no=heading.page_number)
+        rblocks = [block_by_id[b] for b in para.source_block_ids if b in block_by_id] if para else [block]
+        sid, headings, lvls = _section_info(record, block, stack)
+        assoc_figs = _unique(
+            fid for b in rblocks
+            for fid in (([b.figure_id] if b.figure_id else []) + (cap_figs_by_ref.get(b.source_ref, []) if b.kind == "caption" else []))
+        )
+        src_imgs = _unique(figures[fid].image_path for fid in assoc_figs if fid in figures)
+        refs = assets.resolve(figure_ids=assoc_figs) if assets else []
+        if assoc_figs and assets and refs:
+            emitted_figs.update(assoc_figs)
+        elif assoc_figs and not assets:
+            text += "\n[图片引用：" + "、".join(assoc_figs) + "]"
+            emitted_figs.update(assoc_figs)
+        src_uid = para.paragraph_id if para else block.block_id
+        meta = _base_metadata(
+            record, pages=_unique(b.page_number for b in rblocks), section_id=sid, headings=headings, levels=lvls,
+            element_type="text", block_ids=[b.block_id for b in rblocks], source_unit_ids=[src_uid],
+            source_spans=[_trimmed_span(src_uid, para.text if para else block.text)], figure_ids=assoc_figs,
+            image_paths=refs if assets else src_imgs, asset_ref=refs,
+            bboxes=[{"page_no": b.page_number, "bbox": b.bbox} for b in rblocks if b.bbox],
+            reading_order=min(b.reading_order for b in rblocks), reading_orders=[b.reading_order for b in rblocks],
+            source_refs=_unique(b.source_ref for b in rblocks),
+            asset_persist_failures=_asset_failures(assets, assoc_figs),
+        )
+        if (h := hblocks_by_sec.get(sid)) and headings and headings[-1] and h.text.strip() == headings[-1]:
+            meta["_heading_source"] = _trimmed_span(h.block_id, h.text, page_no=h.page_number)
         out.append(_document(text.strip(), **meta))
-    out.extend(vector_page_documents)
-    if record.applicable_models:
-        models_copy = list(record.applicable_models)
-        for doc in out:
-            doc.metadata["applicable_models"] = list(models_copy)
+    out.extend(vector_docs)
+    norm_models = _unique(str(m).strip() for m in (record.applicable_models or []))
+    for doc in out:
+        doc.metadata["applicable_models"] = list(norm_models)
     attach_image_bindings(record, out, assets)
     return out
