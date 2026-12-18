@@ -45,7 +45,9 @@
 
 ### 售后 Wiki 审核状态
 
-- 售后工单 CSV 或 XLSX 可导出带 YAML Frontmatter 的 UTF-8 Markdown。生成文件包含非空的 `wiki_id`、`title`、`category`、字符串机型列表 `models` 和初始状态 `status: unverified`，按机型生成时使用固定文件名 `wiki_<机型>.md`。
+- 售后工单 CSV 或 XLSX 可导出带 YAML Frontmatter 的 UTF-8 Markdown。生成文件包含非空的 `wiki_id`、`title`、`category`、字符串机型列表 `models` 和初始状态 `status: unverified`，按主题生成时使用固定英文文件名 wiki_<topic>.md。
+- 工单表头前十行内须有设备型号、客户描述及要求、现场检查、处理方式，更换配件可选。空机型和无值的序列号标签归入未标注机型。表格来源行号从 1 起算，CSV 按逻辑记录计数。按保留字段去除多余空白后的完整元组合并，清洗表记录逗号分隔的来源行号和出现次数，过滤表保留行号与原因。
+- case_catalog 为 true 时，models 仅表示整篇覆盖的基础机型集合，不插入跨机型元数据段。每个案例为一个独立段落，以案例编号、机型、主题、故障现象、现场检查、处理方式、更换配件、出现次数的固定顺序输出。每个检索子块只绑定该案例的机型，超长案例按原子块保留。现场检查不等于已确认根因。
 - 人工确认后将 `status` 改为 `verified` 即可被生产入库发现。元数据、关联图片和正文标号可通过 `scripts/validate_wiki.py` 独立检查。生成器拒绝覆盖标记为 `verified` 的现有 Wiki。
 
 ### 模型问答草稿

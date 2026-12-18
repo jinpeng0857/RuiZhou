@@ -1,6 +1,6 @@
 # QY-RAG 运行手册
 
-**当前版本：v0.17.80**
+**当前版本：v0.17.81**
 
 ### 流式回答的性能日志
 
@@ -103,11 +103,13 @@ python -B scripts/evaluate_rag.py --gold data/evaluation/answer_quality/gold_set
 
 ## 6. 售后工单脱敏与结构化 Wiki 生成
 
-在本地脱敏和归类售后工单后，按基础型号导出“故障现象 → 可能原因 → 处理方法”结构化 Wiki：
+将售后 Excel 或 CSV 全量按故障主题导出到独立待审目录。每个案例保留机型、故障现象、现场检查、处理方式、配件和出现次数。检修保养单独归类，未匹配的故障进入其他故障排查。
 
 ```powershell
-python -B scripts/process_work_orders.py "data\raw_work_orders\售后服务工单-20261110102224.xlsx" --split-by-model-dir data/source_documents/wiki --top-models 10
+python -B scripts/process_work_orders.py "data\raw_work_orders\售后服务工单-20261110102224.xlsx" -o data/orders/cases.csv --split-by-topic-dir data/orders/topics
 ```
+
+旧的按机型拆分与数量限制参数已移除。每批使用空的待审目录，审核后只发布本批生成的文件，避免上次的空缺主题残留。替换旧版前备份和核对人工补充，发布后核对新文档再停用旧发布。清洗表与过滤表可能含业务信息，仅限受控本地审计，勿作为知识库源文件。以来源行号核对有效行、过滤行及重复次数，案例编号为本批第一条来源行号。
 
 生成的 Wiki 初始状态为 `unverified`。人工核验后将文件头改为 `status: verified` 即可按第 3 节流程入库。如需只读检查文件结构、关联图片或零件标号：
 

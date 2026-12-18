@@ -547,6 +547,7 @@ def build_structured_documents(record: DocumentRecord, assets: AssetBundle | Non
     out.extend(vector_docs)
     norm_models = _unique(str(m).strip() for m in (record.applicable_models or []))
     for doc in out:
-        doc.metadata["applicable_models"] = list(norm_models)
+        case = re.match(r"^案例编号：\d+；机型：([^；]+)；主题：", doc.page_content)
+        doc.metadata["applicable_models"] = [case[1]] if case else list(norm_models)
     attach_image_bindings(record, out, assets)
     return out

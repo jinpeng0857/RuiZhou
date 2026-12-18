@@ -349,7 +349,8 @@ def parse_markdown(
             reading_parts.append(text)
         return block
 
-    meta_summary = _format_metadata_summary(meta)
+    # 跨机型案例目录的机型清单不能作为整篇适用范围进入检索。
+    meta_summary = "" if meta.get("case_catalog") is True else _format_metadata_summary(meta)
     if meta_summary:
         _append_block(
             kind="paragraph",

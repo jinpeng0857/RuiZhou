@@ -432,7 +432,12 @@ def split_documents(documents: list, *, chunk_size: int = 500, chunk_overlap: in
         parent_id = f"parent_{_id(gkey)}"
         first = sources[0].metadata
         et = first.get("element_type") or first.get("node_type", "text")
-        is_atomic = et in {"table", "table_cell", "image", "figure"} or bool(first.get("is_diagram_text"))
+        # 售后案例的现场检查和处理方式必须一起召回。
+        is_case = len(sources) == 1 and re.match(
+            r"^案例编号：\d+；机型：.*?；主题：.*?；故障现象：.*?；现场检查：.*?；处理方式：",
+            sources[0].page_content,
+        ) is not None
+        is_atomic = is_case or et in {"table", "table_cell", "image", "figure"} or bool(first.get("is_diagram_text"))
         context, heading_src = _build_chunk_prefix(first), first.get("_heading_source")
         if is_atomic and et == "table" and len(sources) == 1:
             table_docs = _oversized_table_documents(sources[0], gkey, chunk_size=chunk_size, measure=measure,
